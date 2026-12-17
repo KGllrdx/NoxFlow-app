@@ -1,0 +1,1746 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  getLocalTodayISO,
+  formatNaturalDate,
+  num,
+  parseHours,
+  THEME_OPTIONS,
+  normalizeThemeId,
+  resolveSettingsNav,
+  evaluateFirstUseState,
+  buildOnboardingSelection,
+  getCountryDefaultCurrency,
+  resolveSidebarAction,
+  getCategoryCardsToggleState,
+  evaluateFabVisibility,
+  evaluateFloatingMenuVisibility,
+  evaluateLeftEdgeSwipe,
+  computeResultsChartSummary,
+  evaluatePwaInstallState,
+  evaluateConnectivityState,
+  TOUR_STEPS,
+  resolveTourTargetSelector,
+  getTourStepConfig,
+  STORAGE_KEY,
+  I18N
+} from "./config.js";
+import fs from "node:fs";
+import {
+  calcEarner,
+  calcEarnerExtra,
+  calcTotals,
+  getItemRealSpent,
+  getSavingsItemFlow,
+  getSavingsAccumulated,
+  computeNextPayDate,
+  inferPeriodPayFrequency,
+  evaluateMonthlyPinDue,
+  getMonthlyCycleAccumulation,
+  getDebtProgress,
+  buildItemsForNewPeriod,
+  syncCrossPeriodDebtsAndSavings,
+  isPeriodEarlier,
+  sortPeriodsByDateDesc
+} from "./tax-engine.js";
+import {
+  extractTablesFromGrid,
+  analyzeWorkbookForImport,
+  buildPeriodsFromImportPreview,
+  evaluateMobileLargeImportNotice,
+  detectWorkbookDateOrder,
+  parseSheetDateFromText,
+  normalizeImportedState,
+  normalizePeriodObj,
+  normalizeEarnerObj,
+  normalizeItemObj,
+  createBlankPeriod,
+  defaultData,
+} from "./app.js";
+
+test("Local date helpers avoid UTC off-by-one shifts", () => {
+  // 23:55 local time on Dec 9, 2026 (in UTC-8 this would be 2026-12-10T07:55:00Z in ISO!)
+  const lateLocal = new Date(2026, 11, 9, 23, 55, 0);
+  assert.equal(getLocalTodayISO(lateLocal), "2026-12-09");
+  assert.equal(formatNaturalDate("2026-12-09", "short", "es"), "9 dic 2026");
+  assert.equal(formatNaturalDate("2026-12-09", "short", "en"), "Dec 9, 2026");
+});
+
+test("Tax engine calculates US W-4, overtime 1.5x, 1099, and multi-country rules accurately", () => {
+  const periodUS = createBlankPeriod("p1", "2026-12-09", "Test US", "US", "USD");
+
+  // Hourly + overtime (45h + 40h = 80 reg + 5 OT @ 20/hr = 1600 + 150 = 1750 gross)
+  const hourlyEarner = {
+    id: "e1",
+    active: true,
+    payType: "hourly",
+    rate: "20",
+    hours1: "45",
+    hours2: "40",
+    overtime: true,
+    payFreq: "26",
+    w4: "single",
+    state: "FL", // 0% state tax
+  };
+  const resUS = calcEarner(hourlyEarner, periodUS, "US");
+  assert.equal(resUS.regHours, 80);
+  assert.equal(resUS.otHours, 5);
+  assert.equal(resUS.gross, 1750);
+  assert.ok(resUS.fit > 0);
+  assert.ok(Math.abs(resUS.ss - 1750 * 0.062) < 0.01);
+  assert.ok(Math.abs(resUS.med - 1750 * 0.0145) < 0.01);
+  assert.equal(resUS.sit, 0);
+  assert.ok(resUS.net < resUS.gross && resUS.net > 1200);
+
+  // 1099 contractor has 0 withholding
+  const res1099 = calcEarner({ ...hourlyEarner, residency: "contractor_1099" }, periodUS, "US");
+  assert.equal(res1099.net, 1750);
+  assert.equal(res1099.fit, 0);
+
+  // Venezuela formal SSO/FAOV (~4.5%)
+  const periodVE = createBlankPeriod("p2", "2026-12-09", "Test VE", "VE", "USD");
+  const resVE = calcEarner({ id: "e2", active: true, payType: "salary", rate: "1000", veFormal: true }, periodVE, "VE");
+  assert.equal(resVE.gross, 1000);
+  assert.equal(resVE.ss, 45);
+  assert.equal(resVE.net, 955);
+
+  // Custom % rule (e.g. UK / INTL)
+  const periodCustom = createBlankPeriod("p3", "2026-12-09", "Custom", "GB", "GBP");
+  const resCustom = calcEarner({ id: "e3", active: true, payType: "salary", rate: "2000", customDedPct: "15" }, periodCustom, "GB");
+  assert.equal(resCustom.fit, 300);
+  assert.equal(resCustom.net, 1700);
+});
+
+test("parseHours and calcEarner handle both decimal (42.60) and HH:MM (42:36) accurately including overtime", () => {
+  assert.equal(parseHours("42.60"), 42.6);
+  assert.equal(parseHours("42:36"), 42.6);
+  assert.equal(parseHours("40:15"), 40.25);
+  assert.equal(parseHours("42:"), 42);
+  assert.equal(parseHours(":30"), 0.5);
+  assert.equal(parseHours(""), 0);
+
+  const period = createBlankPeriod("p_hhmm", "2026-12-09", "HH:MM Test", "US", "USD");
+
+  // 42:36 (= 42.60h -> 40 reg + 2.6 OT) + 40:15 (= 40.25h -> 40 reg + 0.25 OT)
+  // Rate = $20/hr, 1099 contractor so Gross == Net
+  const earnerHHMM = {
+    id: "e_hhmm",
+    active: true,
+    payType: "hourly",
+    rate: "20",
+    hours1: "42:36",
+    hours2: "40:15",
+    overtime: true,
+    payFreq: "26",
+    residency: "contractor_1099",
+  };
+  const earnerDec = { ...earnerHHMM, hours1: "42.60", hours2: "40.25" };
+
+  const resHHMM = calcEarner(earnerHHMM, period, "US");
+  const resDec = calcEarner(earnerDec, period, "US");
+
+  assert.equal(resHHMM.regHours, 80);
+  assert.ok(Math.abs(resHHMM.otHours - 2.85) < 1e-9);
+  // 80 * 20 + 2.85 * 30 = 1600 + 85.5 = 1685.5
+  assert.ok(Math.abs(resHHMM.gross - 1685.5) < 1e-9);
+  assert.equal(resHHMM.gross, resDec.gross);
+  assert.equal(resHHMM.net, resDec.net);
+
+  // Exact repeating minutes (40:20 @ $40/hr -> 1/3 hr OT * 1.5 * 40 = $20.00 exact overtime)
+  const resRepeating = calcEarner({
+    id: "e_rep",
+    active: true,
+    payType: "hourly",
+    rate: "40",
+    hours1: "40:20",
+    hours2: "0",
+    overtime: true,
+    residency: "contractor_1099",
+  }, period, "US");
+  assert.ok(Math.abs(resRepeating.gross - 1620) < 1e-9);
+});
+
+test("calcTotals auto-sums itemized purchases and respects received extra incomes", () => {
+  const period = createBlankPeriod("p_tot", "2026-12-09", "Quincena", "US", "USD");
+  period.realFunds = 1500;
+  period.earners = [
+    { id: "e1", active: true, payType: "salary", rate: "1500", payFreq: "24", residency: "contractor_1099" }
+  ];
+  period.extraIncomes = [
+    { id: "ex1", label: "Saldo previo", amount: "200", received: true },
+    { id: "ex2", label: "Reembolso pendiente", amount: "100", received: false }
+  ];
+  period.items = [
+    {
+      id: "i1",
+      cat: "variable",
+      name: "Supermercado",
+      budgeted: "300",
+      real: "50",
+      purchases: [
+        { id: "pu1", note: "Tienda A", amount: "85.50", date: "2026-12-08" },
+        { id: "pu2", note: "Tienda B", amount: "34.50", date: "2026-12-09" }
+      ]
+    },
+    {
+      id: "i2",
+      cat: "fixed",
+      name: "Internet",
+      budgeted: "60",
+      real: "60",
+      purchases: []
+    }
+  ];
+
+  assert.equal(getItemRealSpent(period.items[0]), 120);
+  const tot = calcTotals(period, "US");
+  assert.equal(tot.payrollNet, 1500);
+  assert.equal(tot.extraTotal, 300);
+  assert.equal(tot.extraReceivedTotal, 200);
+  assert.equal(tot.proj, 1800);
+  assert.equal(tot.totalRealFunds, 1700); // 1500 + 200 received
+  assert.equal(tot.budgeted, 360);
+  assert.equal(tot.realSpent, 180); // 120 + 60
+  assert.equal(tot.freeBalance, 1520); // 1700 - 180
+});
+
+test("extractTablesFromGrid separates stacked and side-by-side multi-table sheets accurately", () => {
+  const grid = [
+    ["Ingresos Quincena", "", "", "", "Gastos Mensuales", "", ""],
+    ["Concepto", "Monto", "Fecha", "", "Concepto", "Presupuestado", "Gastado Real"],
+    ["Salario Principal", 2200, "12/25/2026", "", "Alquiler Apartamento", 950, 950],
+    ["Bono Freelance", 350, "2026-12-10", "", "Supermercado", 400, 315.40],
+    ["", "", "", "", "Total Gastos", 1350, 1265.40],
+    [],
+    ["Movimientos Tarjeta", "", ""],
+    ["Descripción", "Importe", "Tipo"],
+    ["Devolución Amazon", 45.20, "Abono"],
+    ["Restaurante", -68.90, ""],
+  ];
+
+  const tables = extractTablesFromGrid(grid, "Resumen");
+  assert.equal(tables.length, 3);
+
+  // Table 1: Incomes (side-by-side left)
+  assert.equal(tables[0].title, "Ingresos Quincena");
+  assert.equal(tables[0].rows.length, 2);
+  assert.equal(tables[0].rows[0].kind, "income");
+  assert.equal(tables[0].rows[0].date, "2026-12-25"); // MM/DD/YYYY fallback verified!
+  assert.equal(num(tables[0].rows[0].real), 2200);
+
+  // Table 2: Expenses (side-by-side right)
+  assert.equal(tables[1].title, "Gastos Mensuales");
+  assert.equal(tables[1].rows.length, 3);
+  assert.equal(tables[1].rows[0].kind, "expense");
+  assert.equal(tables[1].rows[0].category, "fixed"); // Alquiler -> fixed
+  assert.equal(tables[1].rows[0].budgeted, "950.00");
+  assert.equal(tables[1].rows[1].real, "315.40");
+  assert.equal(tables[1].rows[2].kind, "skip"); // "Total Gastos" summary row auto-skipped!
+
+  // Table 3: Stacked below
+  assert.equal(tables[2].title, "Movimientos Tarjeta");
+  assert.equal(tables[2].rows.length, 2);
+  assert.equal(tables[2].rows[0].kind, "income");
+  assert.equal(tables[2].rows[1].kind, "expense");
+  assert.equal(tables[2].rows[1].real, "68.90");
+});
+
+test("normalizeImportedState preserves retro-compatible backups safely", () => {
+  const legacy = {
+    lang: "en",
+    cuts: [
+      {
+        name: "Old Cut",
+        cutDate: "2026-11-15",
+        expenses: [{ title: "Rent", category: "fijo", bud: "1000", real: "1000" }],
+        extras: [{ name: "Refund", val: "50", inBank: true }],
+      }
+    ]
+  };
+  const norm = normalizeImportedState(legacy);
+  assert.ok(norm);
+  assert.equal(norm.lang, "en");
+  assert.equal(norm.periods.length, 1);
+  assert.equal(norm.periods[0].title, "Old Cut");
+  assert.equal(norm.periods[0].items[0].cat, "fixed");
+  assert.equal(norm.periods[0].extraIncomes[0].received, true);
+});
+
+test("computeNextPayDate and evaluateMonthlyPinDue derive next paycheck from payFreq and warn when due early", () => {
+  assert.equal(computeNextPayDate("2026-12-07", "52"), "2026-12-14"); // Weekly +7d
+  assert.equal(computeNextPayDate("2026-12-07", "26"), "2026-12-21"); // Bi-weekly +14d
+  assert.equal(computeNextPayDate("2026-12-01", "24"), "2026-12-16"); // Semi-monthly
+  assert.equal(computeNextPayDate("2026-12-16", "24"), "2027-01-01"); // Semi-monthly next half
+  assert.equal(computeNextPayDate("2026-12-07", "12"), "2027-01-07"); // Monthly
+
+  const perWeekly = createBlankPeriod("pw", "2026-12-07", "Semanal", "US", "USD");
+  perWeekly.earners = [{ id: "e1", active: true, payFreq: "52" }];
+  assert.equal(inferPeriodPayFrequency(perWeekly, "26"), "52");
+
+  // Rent due day 20, cut Dec 7, bi-weekly pay (next pay Dec 21) -> due BEFORE next pay!
+  const evBi = evaluateMonthlyPinDue({ cutDate: "2026-12-07", dueDay: 20, payFreq: "26" });
+  assert.equal(evBi.nextPayIso, "2026-12-21");
+  assert.equal(evBi.nextDueIso, "2026-12-20");
+  assert.equal(evBi.dueBeforeNextPay, true);
+  assert.equal(evBi.needsAdvanceReserve, true);
+  assert.equal(evBi.daysBeforeNextPay, 1);
+
+  // Rent due day 20, cut Dec 7, weekly pay (next pay Dec 14) -> due AFTER next pay
+  const evWk = evaluateMonthlyPinDue({ cutDate: "2026-12-07", dueDay: 20, payFreq: "52" });
+  assert.equal(evWk.nextPayIso, "2026-12-14");
+  assert.equal(evWk.dueBeforeNextPay, false);
+  assert.equal(evWk.needsAdvanceReserve, false);
+
+  // Exact day of next pay (Dec 21 on bi-weekly) -> alerts to set aside ahead
+  const evSameDay = evaluateMonthlyPinDue({ cutDate: "2026-12-07", dueDay: 21, payFreq: "26" });
+  assert.equal(evSameDay.dueOnNextPay, true);
+  assert.equal(evSameDay.needsAdvanceReserve, true);
+
+  // Short-month clamping (day 31 in Feb -> Feb 28)
+  const evFeb = evaluateMonthlyPinDue({ cutDate: "2026-02-20", dueDay: 31, payFreq: "26" });
+  assert.equal(evFeb.nextDueIso, "2026-02-28");
+  assert.equal(evFeb.dueBeforeNextPay, true);
+});
+
+test("getMonthlyCycleAccumulation and buildItemsForNewPeriod track flexible partial contributions and cycle resets", () => {
+  const cut1 = createBlankPeriod("p_dec1", "2026-12-01", "Semana 1", "US", "USD");
+  cut1.earners = [{ id: "e1", active: true, payFreq: "52" }]; // Weekly
+  cut1.items = [
+    {
+      id: "i_groceries",
+      pinId: "pin_groceries",
+      cat: "variable",
+      name: "Supermercado",
+      budgeted: "180.00",
+      recurring: true,
+      pinFreq: "each",
+      pinDay: 1,
+    },
+    {
+      id: "i_rent_1",
+      pinId: "pin_rent",
+      cat: "fixed",
+      name: "Renta",
+      budgeted: "300.00", // Allocated 25% ($300) during a tight week out of $1200 goal
+      pinBaseBudgeted: "1200.00",
+      recurring: true,
+      pinFreq: "monthly",
+      pinDay: 20,
+      pinDecision: "partial",
+    },
+  ];
+
+  // Off-cycle monthly item due day 1 next month (Jan 1) is preserved in pinnedMonthly
+  const pinnedMonthly = [
+    { pinId: "pin_rent", cat: "fixed", name: "Renta", budgeted: "1200.00", owner: "shared", pinDay: 20 },
+    { pinId: "pin_gym", cat: "fixed", name: "Gimnasio", budgeted: "45.00", owner: "shared", pinDay: 2 },
+  ];
+
+  // Accumulation in Cut 1: $300 / $1200 (25%), $900 remaining
+  const acc1 = getMonthlyCycleAccumulation({
+    periods: [cut1],
+    activePeriodId: cut1.id,
+    pinId: "pin_rent",
+    dueDay: 20,
+    targetDueIso: "2026-12-20",
+    payFreq: "52",
+  });
+  assert.equal(acc1.totalAccumulated, 300);
+  assert.equal(acc1.targetAmount, 1200);
+  assert.equal(acc1.remaining, 900);
+  assert.equal(acc1.progressPct, 25);
+
+  // Create Cut 2 on Dec 8 (weekly -> next pay Dec 15). Dec 20 is still > Dec 15,
+  // yet Renta MUST carry forward with remaining $900.00 because partial progress started!
+  const built2 = buildItemsForNewPeriod({
+    prevPeriod: cut1,
+    newCutDate: "2026-12-08",
+    allPeriods: [cut1],
+    pinnedMonthly,
+    payFreq: "52",
+    nowTs: 1000,
+  });
+
+  assert.equal(built2.effectivePayFreq, "52");
+  assert.equal(built2.items.length, 2); // Groceries ("each") + Renta ($900 remaining)
+  const rentCut2 = built2.items.find((x) => x.name === "Renta");
+  assert.ok(rentCut2);
+  assert.equal(rentCut2.budgeted, "900.00");
+  assert.equal(rentCut2.pinBaseBudgeted, "1200.00");
+  assert.equal(rentCut2.pinDecision, "partial");
+
+  // User tightens Cut 2 to $400 instead of $900 -> total accumulated $700, remaining $500
+  rentCut2.budgeted = "400.00";
+  const cut2 = { ...createBlankPeriod("p_dec8", "2026-12-08", "Semana 2", "US", "USD"), earners: cut1.earners, items: built2.items };
+  const acc2 = getMonthlyCycleAccumulation({
+    periods: [cut2, cut1],
+    activePeriodId: cut2.id,
+    pinId: "pin_rent",
+    dueDay: 20,
+    targetDueIso: "2026-12-20",
+    payFreq: "52",
+  });
+  assert.equal(acc2.priorAccumulated, 300);
+  assert.equal(acc2.currentAllocation, 400);
+  assert.equal(acc2.totalAccumulated, 700);
+  assert.equal(acc2.remaining, 500);
+
+  // Create Cut 3 on Dec 15 -> pre-fills final $500 remaining, then completes 100%
+  const built3 = buildItemsForNewPeriod({
+    prevPeriod: cut2,
+    newCutDate: "2026-12-15",
+    allPeriods: [cut2, cut1],
+    pinnedMonthly: built2.nextPinnedMonthly,
+    payFreq: "52",
+    nowTs: 2000,
+  });
+  const rentCut3 = built3.items.find((x) => x.name === "Renta");
+  assert.ok(rentCut3);
+  assert.equal(rentCut3.budgeted, "500.00");
+
+  // Once Cut 3 covers the remaining $500 ($1200 total), creating Cut 4 on Dec 18 does NOT double-charge Dec Rent!
+  const cut3 = { ...createBlankPeriod("p_dec15", "2026-12-15", "Semana 3", "US", "USD"), earners: cut1.earners, items: built3.items };
+  const built4 = buildItemsForNewPeriod({
+    prevPeriod: cut3,
+    newCutDate: "2026-12-18",
+    allPeriods: [cut3, cut2, cut1],
+    pinnedMonthly: built3.nextPinnedMonthly,
+    payFreq: "52",
+    nowTs: 3000,
+  });
+  assert.equal(built4.items.some((x) => x.name === "Renta"), false);
+
+  // When a new month arrives (Dec 29 -> nextPay Jan 5), Gimnasio (due Jan 2) appears with full $45!
+  const builtJan = buildItemsForNewPeriod({
+    prevPeriod: cut3,
+    newCutDate: "2026-12-29",
+    allPeriods: [cut3, cut2, cut1],
+    pinnedMonthly: built3.nextPinnedMonthly,
+    payFreq: "52",
+    nowTs: 4000,
+  });
+  const gymJan = builtJan.items.find((x) => x.name === "Gimnasio");
+  assert.ok(gymJan);
+  assert.equal(gymJan.budgeted, "45.00");
+});
+
+test("getDebtProgress and buildItemsForNewPeriod track cumulative debt payments and carry remaining > $0 across cuts", () => {
+  const cut1 = createBlankPeriod("d_cut1", "2026-12-01", "Corte 1", "US", "USD");
+  cut1.items = [
+    {
+      id: "debt_item_1",
+      pinId: "debt_item_1",
+      debtId: "debt_visa",
+      cat: "debt",
+      name: "Tarjeta Visa",
+      debtTotal: "200.00",
+      budgeted: "50.00",
+      real: "50.00",
+      recurring: false,
+      purchases: []
+    },
+    {
+      id: "debt_item_paid",
+      pinId: "debt_item_paid",
+      debtId: "debt_friend",
+      cat: "debt",
+      name: "Préstamo Amigo",
+      debtTotal: "80.00",
+      budgeted: "80.00",
+      real: "80.00",
+      recurring: false,
+      pinFreq: "each",
+      purchases: []
+    }
+  ];
+
+  // Cut 1 progress: $50 / $200 paid, $150 remaining (25%); Préstamo Amigo is $80/$80 paid off
+  const dp1 = getDebtProgress({ periods: [cut1], activePeriodId: cut1.id, item: cut1.items[0], periodDate: cut1.date });
+  assert.equal(dp1.debtTotal, 200);
+  assert.equal(dp1.priorPaid, 0);
+  assert.equal(dp1.currentPaid, 50);
+  assert.equal(dp1.totalPaid, 50);
+  assert.equal(dp1.remaining, 150);
+  assert.equal(dp1.progressPct, 25);
+  assert.equal(dp1.isPaidOff, false);
+
+  const dpPaid1 = getDebtProgress({ periods: [cut1], activePeriodId: cut1.id, item: cut1.items[1], periodDate: cut1.date });
+  assert.equal(dpPaid1.remaining, 0);
+  assert.equal(dpPaid1.isPaidOff, true);
+
+  // Build Cut 2: carries Tarjeta Visa automatically (even without recurring pin!) with $150 remaining;
+  // Préstamo Amigo reached $0 and has no explicit Pin so it is NOT carried!
+  const built2 = buildItemsForNewPeriod({
+    prevPeriod: cut1,
+    newCutDate: "2026-12-15",
+    allPeriods: [cut1],
+    pinnedMonthly: [],
+    payFreq: "26",
+    nowTs: 5000
+  });
+  assert.equal(built2.items.length, 1);
+  const visaCut2 = built2.items[0];
+  assert.equal(visaCut2.name, "Tarjeta Visa");
+  assert.equal(visaCut2.debtId, "debt_visa");
+  assert.equal(visaCut2.debtTotal, "200.00");
+  assert.equal(visaCut2.debtPriorPaid, "50.00");
+  assert.equal(visaCut2.debtRemaining, "150.00");
+  assert.equal(visaCut2.budgeted, "50.00");
+  assert.equal(visaCut2.real, "");
+
+  // In Cut 2, user records two sub-payments ($30 + $20 = $50)
+  visaCut2.purchases = [
+    { id: "pu1", note: "Abono 1", amount: "30.00", date: "2026-12-16" },
+    { id: "pu2", note: "Abono 2", amount: "20.00", date: "2026-12-18" }
+  ];
+  const cut2 = { ...createBlankPeriod("d_cut2", "2026-12-15", "Corte 2", "US", "USD"), items: [visaCut2] };
+  const periodsOrder = [cut2, cut1]; // newest first, like state.periods.unshift
+
+  // Check Cut 2 progress ($50 prev + $50 this cut = $100 / $200, remaining $100, 50%)
+  const dp2 = getDebtProgress({ periods: periodsOrder, activePeriodId: cut2.id, item: visaCut2, periodDate: cut2.date });
+  assert.equal(dp2.priorPaid, 50);
+  assert.equal(dp2.currentPaid, 50);
+  assert.equal(dp2.totalPaid, 100);
+  assert.equal(dp2.remaining, 100);
+  assert.equal(dp2.progressPct, 50);
+  assert.equal(dp2.isPaidOff, false);
+
+  // Cut 1 point-in-time view remains $50 / $200 (not polluted by future Cut 2)
+  const dp1ViewingHistory = getDebtProgress({ periods: periodsOrder, activePeriodId: cut1.id, item: cut1.items[0], periodDate: cut1.date });
+  assert.equal(dp1ViewingHistory.totalPaid, 50);
+  assert.equal(dp1ViewingHistory.remaining, 150);
+
+  // If Cut 1 is later deleted, Cut 2 still preserves persisted debtPriorPaid ($50) -> still $100/$200
+  const dp2AfterDelCut1 = getDebtProgress({ periods: [cut2], activePeriodId: cut2.id, item: visaCut2, periodDate: cut2.date });
+  assert.equal(dp2AfterDelCut1.priorPaid, 50);
+  assert.equal(dp2AfterDelCut1.totalPaid, 100);
+  assert.equal(dp2AfterDelCut1.remaining, 100);
+
+  // Build Cut 3 with higher planned payment ($120 in Cut 2 capped at remaining $100 in Cut 3!)
+  visaCut2.budgeted = "120.00";
+  const built3 = buildItemsForNewPeriod({
+    prevPeriod: cut2,
+    newCutDate: "2026-12-29",
+    allPeriods: periodsOrder,
+    pinnedMonthly: [],
+    payFreq: "26",
+    nowTs: 6000
+  });
+  assert.equal(built3.items.length, 1);
+  const visaCut3 = built3.items[0];
+  assert.equal(visaCut3.budgeted, "100.00"); // capped at remaining $100
+  assert.equal(visaCut3.debtPriorPaid, "100.00");
+  assert.equal(visaCut3.debtRemaining, "100.00");
+
+  // Pay off remaining $100 in Cut 3 -> Cut 4 must NOT carry Tarjeta Visa anymore
+  visaCut3.real = "100.00";
+  const cut3 = { ...createBlankPeriod("d_cut3", "2026-12-29", "Corte 3", "US", "USD"), items: [visaCut3] };
+  const dp3 = getDebtProgress({ periods: [cut3, cut2, cut1], activePeriodId: cut3.id, item: visaCut3, periodDate: cut3.date });
+  assert.equal(dp3.totalPaid, 200);
+  assert.equal(dp3.remaining, 0);
+  assert.equal(dp3.progressPct, 100);
+  assert.equal(dp3.isPaidOff, true);
+
+  const built4 = buildItemsForNewPeriod({
+    prevPeriod: cut3,
+    newCutDate: "2027-01-12",
+    allPeriods: [cut3, cut2, cut1],
+    pinnedMonthly: [],
+    payFreq: "26",
+    nowTs: 7000
+  });
+  assert.equal(built4.items.length, 0);
+
+  // Verify normalizeImportedState keeps debt cumulative fields intact
+  const reimported = normalizeImportedState({ periods: [cut2, cut1] });
+  assert.equal(reimported.periods[0].items[0].debtId, "debt_visa");
+  assert.equal(reimported.periods[0].items[0].debtTotal, "200.00");
+  assert.equal(reimported.periods[0].items[0].debtPriorPaid, "50.00");
+});
+
+function makeMockWorkbookFromGrids(sheetsMap) {
+  const SheetNames = Object.keys(sheetsMap);
+  const Sheets = {};
+  const encodeCell = ({ r, c }) => {
+    let col = "";
+    let n = c;
+    do {
+      col = String.fromCharCode(65 + (n % 26)) + col;
+      n = Math.floor(n / 26) - 1;
+    } while (n >= 0);
+    return `${col}${r + 1}`;
+  };
+  const decodeCell = (ref) => {
+    const m = String(ref).match(/^([A-Z]+)(\d+)$/);
+    let c = 0;
+    for (let i = 0; i < m[1].length; i++) {
+      c = c * 26 + (m[1].charCodeAt(i) - 64);
+    }
+    return { c: c - 1, r: parseInt(m[2], 10) - 1 };
+  };
+  const utils = {
+    encode_cell: encodeCell,
+    decode_range: (rng) => {
+      const [a, b] = rng.split(":");
+      return { s: decodeCell(a), e: decodeCell(b) };
+    }
+  };
+  const xlsxLib = { utils, SSF: { is_date: () => false } };
+
+  SheetNames.forEach((name) => {
+    const grid = sheetsMap[name];
+    const ws = {};
+    let maxR = 0;
+    let maxC = 0;
+    grid.forEach((row, r) => {
+      row.forEach((val, c) => {
+        if (r > maxR) maxR = r;
+        if (c > maxC) maxC = c;
+        if (val === "" || val === null || val === undefined) return;
+        const addr = encodeCell({ r, c });
+        ws[addr] = typeof val === "number" ? { t: "n", v: val } : { t: "s", v: String(val) };
+      });
+    });
+    ws["!ref"] = `A1:${encodeCell({ r: maxR, c: maxC })}`;
+    Sheets[name] = ws;
+  });
+
+  return { workbook: { SheetNames, Sheets }, xlsxLib };
+}
+
+test("parseSheetDateFromText and detectWorkbookDateOrder resolve date-named tabs accurately", () => {
+  assert.equal(detectWorkbookDateOrder(["12-07-26", "12-21-26"], "es"), "MDY");
+  assert.equal(detectWorkbookDateOrder(["07-12-26", "21-12-26"], "en"), "DMY");
+  assert.equal(parseSheetDateFromText("12-07-26", "MDY", 2026), "2026-12-07");
+  assert.equal(parseSheetDateFromText("Dec 21, 2026", "MDY", 2026), "2026-12-21");
+  assert.equal(parseSheetDateFromText("7-Dic-26", "DMY", 2026), "2026-12-07");
+  assert.equal(parseSheetDateFromText("Corte 15 de diciembre 2026", "DMY", 2026), "2026-12-15");
+});
+
+test("analyzeWorkbookForImport & buildPeriodsFromImportPreview handle single-sheet dashboard with paycheck metrics, 4 categories, and ignore totals/loose cells", () => {
+  const dashboardGrid = [
+    ["PERSONAL BUDGET DASHBOARD", "", "", "", ""],
+    ["Last Updated", "2026-12-07", "", "", ""],
+    ["", "", "", "", ""],
+    ["Paycheck Estimator", "", "", "", ""],
+    ["Hours Worked", 80, "Hourly Rate", 25, ""],
+    ["Bonus", 150, "Taxes", 320, ""],
+    ["Total Projection", 1830, "Actual Pay", 1795.50, ""],
+    ["", "", "", "", ""],
+    ["Budget Items", "Budgeted", "Actual", "", ""],
+    ["Fixed Bills", "", "", "", ""],
+    ["Rent", 950, 950, "", ""],
+    ["Internet & Phone", 85, 85, "", ""],
+    ["Total Fixed", 1035, 1035, "", ""],
+    ["Variable Expenses", "", "", "", ""],
+    ["Groceries", 320, 290, "", ""],
+    ["Debts & Loans", "", "", "", ""],
+    ["Capital One Visa", 120, 120, "", ""],
+    ["Savings & Investing", "", "", "", ""],
+    ["Emergency Fund", 200, 200, "", ""],
+    ["Remaining Balance", 155, 150.50, "", ""],
+    ["Grand Total", 1675, 1645, "", ""],
+    ["", "", "", "", ""],
+    ["Note: verify bank on Friday", "", "", "", ""],
+  ];
+
+  const { workbook, xlsxLib } = makeMockWorkbookFromGrids({ "Dec 7, 2026": dashboardGrid });
+  const analysis = analyzeWorkbookForImport(workbook, xlsxLib, { filename: "Dashboard.xlsx", lang: "es" });
+
+  assert.equal(analysis.sheets.length, 1);
+  assert.equal(analysis.sheets[0].cutDate, "2026-12-07");
+
+  const incomeRows = analysis.rows.filter((r) => r.kind === "income");
+  const expenseRows = analysis.rows.filter((r) => r.kind === "expense");
+  const skipRows = analysis.rows.filter((r) => r.kind === "skip");
+
+  // Paycheck block collapses Hours/Rate/Bonus/Taxes into 1 non-zero projected + actual income!
+  assert.equal(incomeRows.length, 1);
+  assert.equal(incomeRows[0].budgeted, "1830.00");
+  assert.equal(incomeRows[0].real, "1795.50");
+  assert.equal(incomeRows[0].received, true);
+
+  // Hours, Rate, Bonus, Taxes must NOT leak as expenses; loose note must NOT appear!
+  assert.equal(expenseRows.length, 5);
+  assert.deepEqual(expenseRows.map((r) => r.concept), [
+    "Rent",
+    "Internet & Phone",
+    "Groceries",
+    "Capital One Visa",
+    "Emergency Fund"
+  ]);
+  assert.deepEqual(expenseRows.map((r) => r.category), [
+    "fixed",
+    "fixed",
+    "variable",
+    "debt",
+    "savings"
+  ]);
+
+  // Total Fixed, Remaining Balance, and Grand Total were ignored as skip!
+  assert.equal(skipRows.length, 3);
+  assert.equal(analysis.rows.some((r) => /Hours|Rate|Note|Dashboard|Last Updated/i.test(r.concept)), false);
+
+  // Importing must preserve non-zero Projected & Actual funds via calcTotals (syncPayroll disabled!)
+  const built = buildPeriodsFromImportPreview({
+    targetMode: "new",
+    cutTitle: "Dashboard Dec 7",
+    cutDate: "2026-12-07",
+    sheets: analysis.sheets,
+    rows: analysis.rows
+  }, { lang: "es", nowTs: 9000 });
+
+  assert.equal(built.createdPeriods.length, 1);
+  const per = built.createdPeriods[0];
+  assert.equal(per.syncPayroll, false);
+  const tot = calcTotals(per, "US");
+  assert.equal(tot.proj, 1830);
+  assert.equal(tot.totalRealFunds, 1795.5);
+  assert.equal(tot.realSpent, 1645);
+});
+
+test("analyzeWorkbookForImport & buildPeriodsFromImportPreview create independent cuts per selected tab without mixing", () => {
+  const sheet1 = [
+    ["Paycheck 1", "Amount", "Actual"],
+    ["Total Projection", 2000, ""],
+    ["Actual Pay", "", 1950],
+    [],
+    ["Gastos", "Presupuestado", "Real"],
+    ["Alquiler", 900, 900],
+    ["Tarjeta Visa", 150, 150],
+    ["Grand Total", 1050, 1050]
+  ];
+  const sheet2 = [
+    ["Paycheck 2 Estimator", ""],
+    ["Hours", 75],
+    ["Rate", 20],
+    ["Bonus", 100],
+    [],
+    ["Expenses", "Budgeted", "Actual"],
+    ["Groceries", 250, 230],
+    ["Fondo de Emergencia", 300, 300]
+  ];
+  const sheet3Skipped = [
+    ["Expenses", "Amount"],
+    ["Extra Test", 50]
+  ];
+
+  const { workbook, xlsxLib } = makeMockWorkbookFromGrids({
+    "12-07-26": sheet1,
+    "12-21-26": sheet2,
+    "Plantilla Vacía": sheet3Skipped
+  });
+  const analysis = analyzeWorkbookForImport(workbook, xlsxLib, { filename: "Quincenas.xlsx", lang: "es" });
+
+  assert.equal(analysis.sheets.length, 3);
+  assert.equal(analysis.sheets[0].cutDate, "2026-12-07");
+  assert.equal(analysis.sheets[1].cutDate, "2026-12-21");
+
+  // User unchecks sheet 3 ("Plantilla Vacía") so only Dec 7 and Dec 21 load as independent cuts
+  analysis.sheets[2].selected = false;
+
+  const built = buildPeriodsFromImportPreview({
+    targetMode: "per_sheet",
+    sheets: analysis.sheets,
+    rows: analysis.rows
+  }, { lang: "es", nowTs: 12000 });
+
+  assert.equal(built.mode, "per_sheet");
+  assert.equal(built.createdPeriods.length, 2);
+
+  const cutDec7 = built.createdPeriods[0];
+  const cutDec21 = built.createdPeriods[1];
+
+  assert.equal(cutDec7.date, "2026-12-07");
+  assert.equal(cutDec7.title, "12-07-26");
+  const totDec7 = calcTotals(cutDec7, "US");
+  assert.equal(totDec7.proj, 2000);
+  assert.equal(totDec7.totalRealFunds, 1950);
+  assert.deepEqual(cutDec7.items.map((x) => [x.name, x.cat]), [
+    ["Alquiler", "fixed"],
+    ["Tarjeta Visa", "debt"]
+  ]);
+
+  assert.equal(cutDec21.date, "2026-12-21");
+  assert.equal(cutDec21.title, "12-21-26");
+  // Computed from Hours(75)*Rate(20) + Bonus(100) = 1600 projected & real
+  const totDec21 = calcTotals(cutDec21, "US");
+  assert.equal(totDec21.proj, 1600);
+  assert.equal(totDec21.totalRealFunds, 1600);
+  assert.deepEqual(cutDec21.items.map((x) => [x.name, x.cat]), [
+    ["Groceries", "variable"],
+    ["Fondo de Emergencia", "savings"]
+  ]);
+});
+
+test("evaluateMobileLargeImportNotice flags large imports (>3 sheets or >75 rows) only on narrow viewports (<768px)", () => {
+  // Desktop / tablet (>= 768px): never warns even on huge files
+  assert.equal(evaluateMobileLargeImportNotice({ viewportWidth: 1440, sheetCount: 6, rowCount: 140, lang: "es" }).show, false);
+  assert.equal(evaluateMobileLargeImportNotice({ viewportWidth: 768, sheetCount: 5, rowCount: 90, lang: "es" }).show, false);
+
+  // Mobile (< 768px) with small file (<= 3 sheets and <= 75 rows): no warning
+  assert.equal(evaluateMobileLargeImportNotice({ viewportWidth: 390, sheetCount: 3, rowCount: 75, lang: "es" }).show, false);
+
+  // Mobile (< 768px) with > 3 sheets: shows notice with counts and tablet/desktop recommendation
+  const resSheets = evaluateMobileLargeImportNotice({ viewportWidth: 390, sheetCount: 4, rowCount: 28, lang: "es" });
+  assert.equal(resSheets.show, true);
+  assert.ok(resSheets.message.includes("4 pestañas") && resSheets.message.includes("28 filas"));
+  assert.ok(/tablet o computadora/i.test(resSheets.message));
+
+  // Mobile (< 768px) with > 75 rows even on 1 sheet: shows notice in English
+  const resRows = evaluateMobileLargeImportNotice({ viewportWidth: 412, sheetCount: 1, rowCount: 82, lang: "en" });
+  assert.equal(resRows.show, true);
+  assert.ok(resRows.message.includes("1 sheet") && resRows.message.includes("82 rows"));
+  assert.ok(/tablet or computer/i.test(resRows.message));
+});
+
+test("THEME_OPTIONS and normalizeThemeId expose all 4 expected themes safely", () => {
+  assert.deepEqual(
+    THEME_OPTIONS.map((t) => [t.id, t.es]),
+    [
+      ["light", "Claro Original"],
+      ["cream", "Crema Cálido"],
+      ["dark", "Oscuro"],
+      ["midnight", "Medianoche"]
+    ]
+  );
+  assert.equal(normalizeThemeId("cream"), "cream");
+  assert.equal(normalizeThemeId("MIDNIGHT"), "midnight");
+  assert.equal(normalizeThemeId("dark"), "dark");
+  assert.equal(normalizeThemeId("light"), "light");
+  assert.equal(normalizeThemeId("invalid-theme"), "light");
+});
+
+test("resolveSettingsNav drills into the 4 Settings categories and navigates back cleanly", () => {
+  // Opening settings from budget view remembers prevView="budget" and lands at category menu (null)
+  let nav = resolveSettingsNav({ view: "budget", settingsCategory: null, prevView: "home" }, "open-settings");
+  assert.deepEqual(nav, { view: "settings", settingsCategory: null, prevView: "budget" });
+
+  // Drilling into each category
+  nav = resolveSettingsNav(nav, "settings-open-cat", "appearance");
+  assert.deepEqual(nav, { view: "settings", settingsCategory: "appearance", prevView: "budget" });
+
+  // Back from subpage returns to Settings category menu (preserving prevView)
+  nav = resolveSettingsNav(nav, "settings-back");
+  assert.deepEqual(nav, { view: "settings", settingsCategory: null, prevView: "budget" });
+
+  // Back from Settings category menu returns to previous app view
+  nav = resolveSettingsNav(nav, "settings-back");
+  assert.deepEqual(nav, { view: "budget", settingsCategory: null, prevView: "budget" });
+
+  // Direct shortcut to files from home empty state
+  const shortcut = resolveSettingsNav({ view: "home", settingsCategory: null, prevView: "home" }, "open-settings", "files");
+  assert.deepEqual(shortcut, { view: "settings", settingsCategory: "files", prevView: "home" });
+});
+
+test("evaluateFirstUseState triggers welcome on fresh storage and skips for returning or legacy users", () => {
+  // Fresh device with no saved localStorage -> requires onboarding
+  assert.deepEqual(evaluateFirstUseState({ hasSavedStorage: false, parsedState: null }), {
+    needsOnboarding: true,
+    onboardingCompleted: false
+  });
+
+  // Incomplete saved draft -> still requires onboarding
+  assert.deepEqual(evaluateFirstUseState({ hasSavedStorage: true, parsedState: { onboardingCompleted: false, periods: [] } }), {
+    needsOnboarding: true,
+    onboardingCompleted: false
+  });
+
+  // Returning user (onboardingCompleted: true) -> skip onboarding
+  assert.deepEqual(evaluateFirstUseState({ hasSavedStorage: true, parsedState: { onboardingCompleted: true, periods: [] } }), {
+    needsOnboarding: false,
+    onboardingCompleted: true
+  });
+
+  // Legacy saved state created prior to onboardingCompleted flag -> skip onboarding safely
+  assert.deepEqual(evaluateFirstUseState({ hasSavedStorage: true, parsedState: { defaultCountry: "MX", periods: [] } }), {
+    needsOnboarding: false,
+    onboardingCompleted: true
+  });
+});
+
+test("defaultData does not assume US on first boot and buildOnboardingSelection validates country + currency", () => {
+  const fresh = defaultData();
+  assert.equal(fresh.onboardingCompleted, false);
+  assert.equal(fresh.defaultCountry, "");
+  assert.equal(fresh.defaultCurrency, "");
+
+  // Cannot proceed before choosing country & currency
+  const emptySel = buildOnboardingSelection({ lang: "es", country: "", currency: "" });
+  assert.equal(emptySel.isValid, false);
+
+  // Choosing a country auto-fills its default currency and makes selection valid
+  const mxSel = buildOnboardingSelection({
+    lang: "es",
+    country: "MX",
+    currency: "",
+    autoFillCurrency: true,
+    getCountryDefaultCurr: getCountryDefaultCurrency
+  });
+  assert.deepEqual(mxSel, {
+    lang: "es",
+    country: "MX",
+    currency: "MXN",
+    isValid: true
+  });
+
+  // User can switch language and customize currency manually
+  const customSel = buildOnboardingSelection({
+    lang: "en",
+    country: "MX",
+    currency: "USD"
+  });
+  assert.deepEqual(customSel, {
+    lang: "en",
+    country: "MX",
+    currency: "USD",
+    isValid: true
+  });
+});
+
+test("resolveSidebarAction collapses desktop/tablet sidebar on X and hides hamburger whenever sidebar is open", () => {
+  // Desktop/tablet landscape (>960px): starts open, hamburger hidden
+  let st = resolveSidebarAction({ action: "sync", viewportWidth: 1280, desktopCollapsed: false, mobileOpen: false });
+  assert.equal(st.isSidebarOpen, true);
+  assert.equal(st.showHamburger, false);
+
+  // Clicking X ("close-sidebar") on large screen collapses sidebar and reveals hamburger
+  st = resolveSidebarAction({ action: "close-sidebar", viewportWidth: 1280, desktopCollapsed: false, mobileOpen: false });
+  assert.equal(st.desktopCollapsed, true);
+  assert.equal(st.isSidebarOpen, false);
+  assert.equal(st.showHamburger, true);
+
+  // Clicking hamburger ("toggle-sidebar") opens desktop sidebar and hides hamburger
+  st = resolveSidebarAction({ action: "toggle-sidebar", viewportWidth: 1280, desktopCollapsed: st.desktopCollapsed, mobileOpen: st.mobileOpen });
+  assert.equal(st.desktopCollapsed, false);
+  assert.equal(st.isSidebarOpen, true);
+  assert.equal(st.showHamburger, false);
+
+  // Navigating between views on desktop keeps sidebar open
+  st = resolveSidebarAction({ action: "close-mobile-only", viewportWidth: 1280, desktopCollapsed: false, mobileOpen: false });
+  assert.equal(st.desktopCollapsed, false);
+  assert.equal(st.isSidebarOpen, true);
+  assert.equal(st.showHamburger, false);
+
+  // Tablet portrait / mobile (<=960px): starts closed with hamburger visible; toggle opens drawer & hides hamburger
+  let mob = resolveSidebarAction({ action: "sync", viewportWidth: 820, desktopCollapsed: false, mobileOpen: false });
+  assert.equal(mob.isSidebarOpen, false);
+  assert.equal(mob.showHamburger, true);
+
+  mob = resolveSidebarAction({ action: "toggle-sidebar", viewportWidth: 820, desktopCollapsed: mob.desktopCollapsed, mobileOpen: mob.mobileOpen });
+  assert.equal(mob.mobileOpen, true);
+  assert.equal(mob.isSidebarOpen, true);
+  assert.equal(mob.showHamburger, false);
+
+  mob = resolveSidebarAction({ action: "close-sidebar", viewportWidth: 820, desktopCollapsed: mob.desktopCollapsed, mobileOpen: mob.mobileOpen });
+  assert.equal(mob.mobileOpen, false);
+  assert.equal(mob.isSidebarOpen, false);
+  assert.equal(mob.showHamburger, true);
+});
+
+test("calcTotals derives Fondos Reales (Banco) from active earners' realIncome without altering projected pay", () => {
+  const period = createBlankPeriod("p_real", "2026-12-13", "Quincena Keith & Eduard", "US", "USD");
+  period.earners = [
+    {
+      id: "e_keith", name: "Keith", active: true, payType: "hourly",
+      rate: "30", hours1: "40", hours2: "40", tips: "100", payFreq: "26",
+      residency: "resident", w4: "single", realIncome: ""
+    },
+    {
+      id: "e_eduard", name: "Eduard", active: true, payType: "hourly",
+      rate: "25", hours1: "40", hours2: "40", tips: "", payFreq: "26",
+      residency: "resident", w4: "single", realIncome: ""
+    }
+  ];
+  period.extraIncomes = [
+    { id: "ex1", label: "Saldo previo", amount: "250", received: true },
+    { id: "ex2", label: "Reembolso", amount: "100", received: false }
+  ];
+  period.items = [
+    { id: "i1", cat: "fixed", name: "Renta", budgeted: "1200", real: "1200", purchases: [] }
+  ];
+
+  // 1. No realIncome entered yet: projected baseline intact, bank funds = 0 (+ 250 bank extra)
+  const projKeithBefore = calcEarner(period.earners[0], period, "US");
+  const projEduardBefore = calcEarner(period.earners[1], period, "US");
+  const tot0 = calcTotals(period, "US");
+  assert.ok(Math.abs(tot0.payrollNet - (projKeithBefore.net + projEduardBefore.net)) < 1e-9);
+  assert.equal(tot0.proj, +(tot0.payrollNet + 350).toFixed(2));
+  assert.equal(tot0.payrollReal, 0);
+  assert.equal(tot0.realFundsBase, 0);
+  assert.equal(tot0.totalRealFunds, 250);
+  assert.equal(tot0.freeBalance, 250 - 1200);
+
+  // 2. Keith enters realIncome = "1850.50"; Eduard stays blank
+  period.earners[0].realIncome = "1850.50";
+  const projKeithAfter = calcEarner(period.earners[0], period, "US");
+  assert.equal(projKeithAfter.gross, projKeithBefore.gross);
+  assert.equal(projKeithAfter.net, projKeithBefore.net);
+  assert.equal(projKeithAfter.fit, projKeithBefore.fit);
+
+  const tot1 = calcTotals(period, "US");
+  assert.equal(tot1.payrollReal, 1850.5);
+  assert.equal(tot1.realFundsBase, 1850.5);
+  assert.equal(tot1.totalRealFunds, 2100.5); // 1850.50 + 250 received extra
+  assert.equal(tot1.freeBalance, 2100.5 - 1200);
+
+  // 3. Eduard enters realIncome = "1400"; sum becomes 3250.50
+  period.earners[1].realIncome = "1400";
+  const tot2 = calcTotals(period, "US");
+  assert.equal(tot2.payrollReal, 3250.5);
+  assert.equal(tot2.realFundsBase, 3250.5);
+  assert.equal(tot2.totalRealFunds, 3500.5);
+  assert.equal(tot2.freeBalance, 3500.5 - 1200);
+
+  // 4. Deactivating Eduard excludes Eduard's realIncome & projected net
+  period.earners[1].active = false;
+  const totInactive = calcTotals(period, "US");
+  assert.equal(totInactive.payrollReal, 1850.5);
+  assert.equal(totInactive.realFundsBase, 1850.5);
+
+  // 5. Clearing Keith's realIncome resets realFundsBase cleanly back to 0
+  period.earners[0].realIncome = "";
+  const totCleared = calcTotals(period, "US");
+  assert.equal(totCleared.payrollReal, 0);
+  assert.equal(totCleared.realFundsBase, 0);
+  assert.equal(totCleared.totalRealFunds, 250);
+});
+
+test("normalizeEarnerObj and normalizePeriodObj preserve realIncome and realFundsFromEarners on backup restore", () => {
+  const norm = normalizePeriodObj({
+    id: "p_bak",
+    date: "2026-12-13",
+    title: "Backup",
+    realFunds: 3200,
+    realFundsFromEarners: true,
+    earners: [
+      { id: "e1", name: "Keith", payType: "salary", rate: "2000", realIncome: "1800" },
+      { id: "e2", name: "Eduard", payType: "salary", rate: "1600", actualPay: "1400" }
+    ]
+  }, 0);
+
+  assert.equal(norm.realFundsFromEarners, true);
+  assert.equal(norm.earners[0].realIncome, "1800");
+  assert.equal(norm.earners[1].realIncome, "1400");
+  const tot = calcTotals(norm, "US");
+  assert.equal(tot.realFundsBase, 3200);
+});
+
+test("calcEarnerExtra and calcEarner support Propina, Bono Fijo, and Bono por Unidad (amount * units)", () => {
+  const period = createBlankPeriod("p_bonus", "2026-12-13", "Bonos", "US", "USD");
+
+  // 1. Tip & Fixed Bonus modes read tips directly
+  const tipEarner = normalizeEarnerObj({
+    id: "e_tip", name: "Ana", payType: "hourly", rate: "20", hours1: "40", hours2: "40",
+    bonusMode: "tip", tips: "175", payFreq: "26", residency: "contractor_1099"
+  }, 0);
+  assert.equal(calcEarnerExtra(tipEarner), 175);
+  assert.equal(calcEarner(tipEarner, period, "US").gross, 1775);
+
+  const fixedEarner = normalizeEarnerObj({
+    id: "e_fix", name: "Luis", payType: "salary", rate: "1500",
+    bonusMode: "fixed", tips: "250", payFreq: "24", residency: "contractor_1099"
+  }, 1);
+  assert.equal(calcEarnerExtra(fixedEarner), 250);
+  assert.equal(calcEarner(fixedEarner, period, "US").gross, 1750);
+
+  // 2. Per-Unit Bonus calculates montoPorUnidad * unidades and integrates into Gross, Taxes, Net, and Totals
+  const unitEarner = normalizeEarnerObj({
+    id: "e_unit", name: "Keith", payType: "hourly", rate: "25", hours1: "40", hours2: "40",
+    bonusMode: "unit", bonusUnitAmount: "150", bonusUnits: "3", tips: "999",
+    payFreq: "26", residency: "resident", w4: "single"
+  }, 2);
+  assert.equal(unitEarner.bonusMode, "unit");
+  assert.equal(calcEarnerExtra(unitEarner), 450); // ignores stale tips, uses 150 * 3
+  const resUnit = calcEarner(unitEarner, period, "US");
+  assert.equal(resUnit.wages, 2000);
+  assert.equal(resUnit.tips, 450);
+  assert.equal(resUnit.gross, 2450);
+  assert.ok(resUnit.net > 0 && resUnit.net < resUnit.gross);
+
+  // 3. Per-Unit Bonus works even when only unit bonuses are earned (no base hourly/salary)
+  const unitOnly = normalizeEarnerObj({
+    id: "e_uonly", bonusMode: "unit", bonusUnitAmount: "150", bonusUnits: "2.5", residency: "contractor_1099"
+  }, 3);
+  assert.equal(calcEarner(unitOnly, period, "US").gross, 375);
+
+  period.earners = [tipEarner, unitEarner];
+  const tot = calcTotals(period, "US");
+  assert.equal(tot.proj, +(1775 + resUnit.net).toFixed(2));
+});
+
+test("evaluateFabVisibility keeps Speed Dial FAB hidden at top or while anchor visible, and shows it after scrolling past", () => {
+  // 1. At top of Budget view: anchor is below viewport (targetTop > 0, isIntersecting = false) -> HIDDEN
+  assert.equal(evaluateFabVisibility({
+    view: "budget", hasPeriods: true, onboardingCompleted: true, modalOpen: false,
+    targetFound: true, isIntersecting: false, targetTop: 820
+  }), false);
+
+  // 2. While first '+ Añadir' button (Gastos Fijos) is visible on screen -> HIDDEN
+  assert.equal(evaluateFabVisibility({
+    view: "budget", hasPeriods: true, onboardingCompleted: true, modalOpen: false,
+    targetFound: true, isIntersecting: true, targetTop: 240
+  }), false);
+
+  // 3. Once first '+ Añadir' exits top edge on scroll down -> VISIBLE
+  assert.equal(evaluateFabVisibility({
+    view: "budget", hasPeriods: true, onboardingCompleted: true, modalOpen: false,
+    targetFound: true, isIntersecting: false, targetTop: -12
+  }), true);
+
+  // 4. Remains visible all the way to bottom of page (donut & totals) -> VISIBLE
+  assert.equal(evaluateFabVisibility({
+    view: "budget", hasPeriods: true, onboardingCompleted: true, modalOpen: false,
+    targetFound: true, isIntersecting: false, targetTop: -1650
+  }), true);
+
+  // 5. Hidden on non-budget views, empty periods, onboarding, or open modals
+  assert.equal(evaluateFabVisibility({
+    view: "home", hasPeriods: true, onboardingCompleted: true, modalOpen: false,
+    targetFound: true, isIntersecting: false, targetTop: -200
+  }), false);
+  assert.equal(evaluateFabVisibility({
+    view: "budget", hasPeriods: false, onboardingCompleted: true, modalOpen: false,
+    targetFound: true, isIntersecting: false, targetTop: -200
+  }), false);
+  assert.equal(evaluateFabVisibility({
+    view: "budget", hasPeriods: true, onboardingCompleted: false, modalOpen: false,
+    targetFound: true, isIntersecting: false, targetTop: -200
+  }), false);
+  assert.equal(evaluateFabVisibility({
+    view: "budget", hasPeriods: true, onboardingCompleted: true, modalOpen: true,
+    targetFound: true, isIntersecting: false, targetTop: -200
+  }), false);
+});
+
+test("getCategoryCardsToggleState, normalizeItemObj, and buildItemsForNewPeriod handle cardClosed & purchasesOpen cleanly", () => {
+  assert.deepEqual(getCategoryCardsToggleState([]), { hasItems: false, allCollapsed: false });
+  assert.deepEqual(getCategoryCardsToggleState([
+    { id: "1", cardClosed: true },
+    { id: "2", cardClosed: false }
+  ]), { hasItems: true, allCollapsed: false });
+  assert.deepEqual(getCategoryCardsToggleState([
+    { id: "1", cardClosed: true },
+    { id: "2", cardClosed: true }
+  ]), { hasItems: true, allCollapsed: true });
+
+  const normCollapsed = normalizeItemObj({
+    id: "i1",
+    cat: "variable",
+    name: "Supermercado",
+    budgeted: "150",
+    cardClosed: true,
+    purchasesOpen: false,
+    purchases: [{ id: "pu1", note: "A", amount: "37.19" }]
+  }, "variable", 0);
+  assert.equal(normCollapsed.cardClosed, true);
+  assert.equal(normCollapsed.purchasesOpen, false);
+  assert.equal(normCollapsed.real, "37.19");
+
+  const prev = createBlankPeriod("p_prev", "2026-12-01", "Prev", "US", "USD");
+  prev.items = [
+    { ...normCollapsed, recurring: true, pinFreq: "each" }
+  ];
+  const carried = buildItemsForNewPeriod({
+    prevPeriod: prev,
+    newCutDate: "2026-12-15",
+    allPeriods: [prev],
+    pinnedMonthly: [],
+    payFreq: "26"
+  });
+  assert.equal(carried.items.length, 1);
+  assert.equal(carried.items[0].cardClosed, false);
+  assert.equal(carried.items[0].purchasesOpen, false);
+});
+
+test("evaluateFloatingMenuVisibility hides button when topbar visible or sidebar/modal open, and shows when topbar scrolled out", () => {
+  // 1. At top of page with header visible -> HIDDEN
+  assert.equal(evaluateFloatingMenuVisibility({
+    onboardingCompleted: true, modalOpen: false, isSidebarOpen: false,
+    topbarFound: true, topbarIntersecting: true, topbarBottom: 68
+  }), false);
+
+  // 2. Header scrolled past top edge (bottom <= 0) and sidebar closed -> VISIBLE
+  assert.equal(evaluateFloatingMenuVisibility({
+    onboardingCompleted: true, modalOpen: false, isSidebarOpen: false,
+    topbarFound: true, topbarIntersecting: false, topbarBottom: -14
+  }), true);
+
+  // 3. Even when scrolled past top edge, if sidebar is currently OPEN -> HIDDEN
+  assert.equal(evaluateFloatingMenuVisibility({
+    onboardingCompleted: true, modalOpen: false, isSidebarOpen: true,
+    topbarFound: true, topbarIntersecting: false, topbarBottom: -140
+  }), false);
+
+  // 4. Hidden during onboarding or open modal
+  assert.equal(evaluateFloatingMenuVisibility({
+    onboardingCompleted: false, modalOpen: false, isSidebarOpen: false,
+    topbarFound: true, topbarIntersecting: false, topbarBottom: -50
+  }), false);
+  assert.equal(evaluateFloatingMenuVisibility({
+    onboardingCompleted: true, modalOpen: true, isSidebarOpen: false,
+    topbarFound: true, topbarIntersecting: false, topbarBottom: -50
+  }), false);
+
+  // 5. Scrolling back up until topbar re-enters viewport -> HIDDEN again
+  assert.equal(evaluateFloatingMenuVisibility({
+    onboardingCompleted: true, modalOpen: false, isSidebarOpen: false,
+    topbarFound: true, topbarIntersecting: true, topbarBottom: 4
+  }), false);
+});
+
+test("evaluateLeftEdgeSwipe opens sidebar cleanly on rightward edge swipe without capturing vertical scroll", () => {
+  // Touch outside left 24px edge -> ignored
+  assert.equal(evaluateLeftEdgeSwipe({ startX: 60, startY: 200, currentX: 160, currentY: 205 }), "ignore");
+
+  // Left-edge start moving vertically -> cancelled so scroll stays native
+  assert.equal(evaluateLeftEdgeSwipe({ startX: 12, startY: 300, currentX: 18, currentY: 240 }), "cancel");
+
+  // Left-edge start moving short distance horizontally -> still tracking
+  assert.equal(evaluateLeftEdgeSwipe({ startX: 10, startY: 300, currentX: 35, currentY: 304 }), "track");
+
+  // Left-edge start swiping clearly right -> open sidebar
+  assert.equal(evaluateLeftEdgeSwipe({ startX: 8, startY: 300, currentX: 72, currentY: 312 }), "open");
+});
+
+test("computeResultsChartSummary computes remaining budget and segments cleanly including over-budget and zero cases", () => {
+  // 1. Under budget: budgeted 1800, spent 1680 -> remaining 120 (7%)
+  const resUnder = computeResultsChartSummary({
+    budgeted: 1800,
+    realSpent: 1680,
+    catSummary: {
+      fixed: { bud: 1200, real: 1200 },
+      variable: { bud: 300, real: 180 },
+      debt: { bud: 100, real: 100 },
+      savings: { bud: 200, real: 200 }
+    }
+  });
+  assert.equal(resUnder.remaining, 120);
+  assert.equal(resUnder.remainingPct, 7);
+  assert.equal(resUnder.totalForRing, 1800);
+  assert.deepEqual(resUnder.segments.map((s) => [s.key, s.value, s.pct]), [
+    ["fixed", 1200, 67],
+    ["variable", 180, 10],
+    ["debt", 100, 6],
+    ["savings", 200, 11]
+  ]);
+
+  // 2. Over budget: spent exceeds budgeted -> remaining clamped to 0, totalForRing = realSpent
+  const resOver = computeResultsChartSummary({
+    budgeted: 1000,
+    realSpent: 1250,
+    catSummary: {
+      fixed: { bud: 700, real: 800 },
+      variable: { bud: 300, real: 450 },
+      debt: { bud: 0, real: 0 },
+      savings: { bud: 0, real: 0 }
+    }
+  });
+  assert.equal(resOver.remaining, 0);
+  assert.equal(resOver.remainingPct, 0);
+  assert.equal(resOver.totalForRing, 1250);
+  assert.equal(resOver.segments[0].pct, 64);
+  assert.equal(resOver.segments[1].pct, 36);
+
+  // 3. Zero budget & zero spent -> safe zeros without NaN
+  const resZero = computeResultsChartSummary({
+    budgeted: 0,
+    realSpent: 0,
+    catSummary: {}
+  });
+  assert.equal(resZero.remaining, 0);
+  assert.equal(resZero.remainingPct, 0);
+  assert.equal(resZero.totalForRing, 0);
+  assert.equal(resZero.segments.every((s) => s.pct === 0 && s.value === 0), true);
+});
+
+test("Savings flow and calcTotals separate deposits from withdrawals without inflating spending or Free Balance", () => {
+  const savMixed = {
+    id: "sav1",
+    cat: "savings",
+    name: "Fondo Emergencia",
+    budgeted: "400",
+    real: "",
+    purchases: [
+      { id: "m1", note: "Aporte quincena", amount: "400", date: "2026-12-01", kind: "deposit" },
+      { id: "m2", note: "Retiro taller", amount: "150", date: "2026-12-05", kind: "withdrawal" }
+    ]
+  };
+  const flowMixed = getSavingsItemFlow(savMixed);
+  assert.equal(flowMixed.deposits, 400);
+  assert.equal(flowMixed.withdrawals, 150);
+  assert.equal(flowMixed.net, 250);
+  assert.equal(savMixed.real, "250.00");
+
+  // Direct single-line withdrawal from savings
+  const savWithdrawOnly = {
+    id: "sav2",
+    cat: "savings",
+    name: "Viajes",
+    budgeted: "0",
+    real: "200",
+    savingsKind: "withdrawal",
+    purchases: []
+  };
+  const flowWdr = getSavingsItemFlow(savWithdrawOnly);
+  assert.equal(flowWdr.deposits, 0);
+  assert.equal(flowWdr.withdrawals, 200);
+  assert.equal(flowWdr.net, -200);
+
+  // Period with $2000 real funds, $500 fixed expense, and $400 deposit + $150 withdrawal
+  const periodMixed = {
+    id: "p_mix",
+    date: "2026-12-10",
+    earners: [{ id: "e1", active: true, realIncome: "2000" }],
+    extraIncomes: [],
+    items: [
+      { id: "fx1", cat: "fixed", name: "Renta", budgeted: "500", real: "500", purchases: [] },
+      savMixed
+    ]
+  };
+  const totMixed = calcTotals(periodMixed, "US");
+  assert.equal(totMixed.totalRealFunds, 2000);
+  assert.equal(totMixed.catSummary.savings.deposits, 400);
+  assert.equal(totMixed.catSummary.savings.withdrawals, 150);
+  assert.equal(totMixed.catSummary.savings.net, 250);
+  assert.equal(totMixed.catSummary.savings.real, 250);
+  // Real spent includes ordinary $500 + net positive savings $250 = $750 (NOT $500 + $400 + $150)
+  assert.equal(totMixed.realSpent, 750);
+  assert.equal(totMixed.freeBalance, 1250);
+
+  // Period with ONLY a $200 withdrawal from savings (should NOT count as ordinary expense or inflate freeBalance)
+  const periodOnlyWdr = {
+    id: "p_wdr",
+    date: "2026-12-24",
+    earners: [{ id: "e1", active: true, realIncome: "2000" }],
+    extraIncomes: [],
+    items: [
+      { id: "fx1", cat: "fixed", name: "Renta", budgeted: "500", real: "500", purchases: [] },
+      savWithdrawOnly
+    ]
+  };
+  const totOnlyWdr = calcTotals(periodOnlyWdr, "US");
+  assert.equal(totOnlyWdr.catSummary.savings.deposits, 0);
+  assert.equal(totOnlyWdr.catSummary.savings.withdrawals, 200);
+  assert.equal(totOnlyWdr.catSummary.savings.net, -200);
+  assert.equal(totOnlyWdr.catSummary.savings.real, 0);
+  assert.equal(totOnlyWdr.realSpent, 500);
+  assert.equal(totOnlyWdr.freeBalance, 1500);
+});
+
+test("getSavingsAccumulated tracks prior deposits minus later withdrawals and normalizeItemObj keeps savings kinds", () => {
+  const cut1 = {
+    id: "cut1",
+    date: "2026-11-15",
+    items: [
+      { id: "s1", pinId: "pin_sav", cat: "savings", name: "Fondo Emergencia", real: "500", savingsKind: "deposit", recurring: true, purchases: [] }
+    ]
+  };
+  const cut2 = {
+    id: "cut2",
+    date: "2026-12-01",
+    items: [
+      {
+        id: "s2",
+        pinId: "pin_sav",
+        cat: "savings",
+        name: "Fondo Emergencia",
+        real: "",
+        recurring: true,
+        purchases: [
+          { id: "m1", note: "Aporte", amount: "200", kind: "deposit" },
+          { id: "m2", note: "Reparación", amount: "150", kind: "withdrawal" }
+        ]
+      }
+    ]
+  };
+  const acc = getSavingsAccumulated({
+    periods: [cut2, cut1],
+    activePeriodId: "cut2",
+    item: cut2.items[0],
+    periodDate: "2026-12-01"
+  });
+  assert.equal(acc.hasPrior, true);
+  assert.equal(acc.priorNet, 500);
+  assert.equal(acc.deposits, 200);
+  assert.equal(acc.withdrawals, 150);
+  assert.equal(acc.net, 50);
+  assert.equal(acc.accumulatedBalance, 550);
+
+  const normSav = normalizeItemObj({
+    cat: "savings",
+    name: "Ahorro",
+    savingsKind: "withdrawal",
+    purchases: [
+      { note: "Dep", amount: "300", kind: "deposit" },
+      { note: "Ret", amount: "100", kind: "withdrawal" }
+    ]
+  }, "savings", 0);
+  assert.equal(normSav.savingsKind, "withdrawal");
+  assert.equal(normSav.purchases[0].kind, "deposit");
+  assert.equal(normSav.purchases[1].kind, "withdrawal");
+  assert.equal(normSav.real, "200.00");
+});
+
+test("evaluatePwaInstallState and evaluateConnectivityState handle installability, standalone suppression, and offline labels", () => {
+  assert.deepEqual(
+    evaluatePwaInstallState({ hasDeferredPrompt: false, isStandalone: false, isIOS: false }),
+    { showSidebarBtn: true, canPromptDirect: false, showIOSGuide: false, isInstalled: false }
+  );
+  assert.deepEqual(
+    evaluatePwaInstallState({ hasDeferredPrompt: true, isStandalone: false, isIOS: false }),
+    { showSidebarBtn: true, canPromptDirect: true, showIOSGuide: false, isInstalled: false }
+  );
+  assert.deepEqual(
+    evaluatePwaInstallState({ hasDeferredPrompt: true, isStandalone: true, isIOS: true }),
+    { showSidebarBtn: false, canPromptDirect: false, showIOSGuide: false, isInstalled: true }
+  );
+
+  assert.deepEqual(evaluateConnectivityState({ online: true, lang: "es" }), {
+    isOffline: false,
+    label: "",
+    cloudTitle: ""
+  });
+  assert.deepEqual(evaluateConnectivityState({ online: false, lang: "es" }), {
+    isOffline: true,
+    label: "Sin conexión · Guardado local activo",
+    cloudTitle: "Guardado local (sin conexión)"
+  });
+  assert.deepEqual(evaluateConnectivityState({ online: false, lang: "en" }), {
+    isOffline: true,
+    label: "Offline · Local save active",
+    cloudTitle: "Saved locally (offline)"
+  });
+});
+
+test("PWA manifest.json and sw.js include required metadata, icon resolutions, and clean cache strategy", () => {
+  const manifest = JSON.parse(fs.readFileSync("./public/manifest.json", "utf8"));
+  assert.equal(manifest.name, "NoxBudget");
+  assert.equal(manifest.short_name, "NoxBudget");
+  assert.ok(manifest.short_name.length <= 12);
+  assert.equal(manifest.display, "standalone");
+  assert.equal(manifest.start_url, "./");
+  assert.equal(manifest.scope, "./");
+  assert.ok(manifest.theme_color);
+  assert.ok(manifest.background_color);
+  assert.ok(manifest.icons.some((i) => i.sizes === "192x192" && i.purpose === "any"));
+  assert.ok(manifest.icons.some((i) => i.sizes === "512x512" && i.purpose === "any"));
+  assert.ok(manifest.icons.some((i) => i.sizes === "512x512" && i.purpose === "maskable"));
+
+  const swCode = fs.readFileSync("./public/sw.js", "utf8");
+  assert.ok(swCode.includes("CACHE_VERSION"));
+  assert.ok(swCode.includes("noxbudget-v13-pwa-1"));
+  assert.ok(swCode.includes("styles.css"));
+  assert.ok(swCode.includes("config.js"));
+  assert.ok(swCode.includes("tax-engine.js"));
+  assert.ok(swCode.includes("app.js"));
+  assert.ok(swCode.includes("url.origin !== self.location.origin"));
+});
+
+test("LocalStorage storage key and theme key remain strictly preserved for user data continuity", () => {
+  assert.equal(STORAGE_KEY, "noxflow_v7_state");
+});
+
+test("TOUR_STEPS defines 10 bilingual actionable steps with graceful fallback selectors and clamped navigation", () => {
+  assert.equal(TOUR_STEPS.es.length, 10);
+  assert.equal(TOUR_STEPS.en.length, 10);
+
+  TOUR_STEPS.es.forEach((step, idx) => {
+    const enStep = TOUR_STEPS.en[idx];
+    assert.equal(step.id, enStep.id);
+    assert.equal(step.prepare, enStep.prepare);
+    assert.ok(Array.isArray(step.selectors) && step.selectors.length > 0);
+    assert.deepEqual(step.selectors, enStep.selectors);
+    assert.ok(step.title.startsWith(`${idx + 1}. `));
+    assert.ok(enStep.title.startsWith(`${idx + 1}. `));
+    assert.ok(step.desc.length > 25 && enStep.desc.length > 25);
+  });
+
+  // Fallback selector resolution handles missing optional DOM targets cleanly
+  const resolvedFallback = resolveTourTargetSelector(
+    ['[data-purchases-collapse]:not(.is-collapsed)', ".expense-purchases-section", "#tourCardBlocks"],
+    (sel) => sel === "#tourCardBlocks"
+  );
+  assert.equal(resolvedFallback, "#tourCardBlocks");
+  assert.equal(resolveTourTargetSelector(["#missing"], () => false), null);
+
+  // Clamping & first/last boundaries
+  const first = getTourStepConfig("es", -5);
+  assert.equal(first.index, 0);
+  assert.equal(first.total, 10);
+  assert.equal(first.isFirst, true);
+  assert.equal(first.isLast, false);
+
+  const last = getTourStepConfig("en", 99);
+  assert.equal(last.index, 9);
+  assert.equal(last.total, 10);
+  assert.equal(last.isFirst, false);
+  assert.equal(last.isLast, true);
+
+  const indexHtml = fs.readFileSync("./index.html", "utf8");
+  const tourBtnMatch = indexHtml.match(/data-action="start-tour"[\s\S]*?<svg([^>]*)>([\s\S]*?)<\/svg>/);
+  assert.ok(tourBtnMatch);
+  const svgAttrs = tourBtnMatch[1];
+  assert.ok(svgAttrs.includes('viewBox="0 0 24 24"'));
+  assert.ok(svgAttrs.includes('fill="none"'));
+  assert.ok(svgAttrs.includes('stroke="currentColor"'));
+  assert.ok(svgAttrs.includes('stroke-width="2"'));
+  assert.ok(svgAttrs.includes('stroke-linecap="round"'));
+  assert.ok(svgAttrs.includes('stroke-linejoin="round"'));
+});
+
+test("syncCrossPeriodDebtsAndSavings propagates debts and savings across existing anterior and posterior cuts", () => {
+  // Scenario: Two existing cuts: "11 dic 2026 — Aubergine" (cut1) and "25 dic 2026 — Aubergine" (cut2)
+  const cut1 = {
+    id: "p_aubergine_1",
+    date: "2026-12-11",
+    title: "Aubergine",
+    items: [
+      {
+        id: "d_visa_1",
+        pinId: "d_visa_pin",
+        debtId: "d_visa_debt",
+        cat: "debt",
+        name: "Tarjeta Visa",
+        debtTotal: "600.00",
+        budgeted: "100.00",
+        real: "100.00",
+        recurring: false,
+        purchases: []
+      },
+      {
+        id: "s_emer_1",
+        pinId: "s_emer_pin",
+        debtId: "",
+        cat: "savings",
+        name: "Fondo Emergencia",
+        budgeted: "300.00",
+        real: "300.00",
+        savingsKind: "deposit",
+        recurring: false,
+        purchases: []
+      }
+    ]
+  };
+
+  const cut2 = {
+    id: "p_aubergine_2",
+    date: "2026-12-25",
+    title: "Aubergine",
+    items: [] // Initially empty when cut1 was edited or created
+  };
+
+  const periods = [cut2, cut1]; // newest first, typical state.periods
+
+  // 1. Initial sync forward into cut2
+  syncCrossPeriodDebtsAndSavings(periods);
+
+  assert.equal(cut2.items.length, 2);
+
+  const visaCut2 = cut2.items.find((it) => it.cat === "debt" && it.name === "Tarjeta Visa");
+  assert.ok(visaCut2);
+  assert.equal(visaCut2.debtTotal, "600.00");
+  assert.equal(visaCut2.debtPriorPaid, "100.00");
+  assert.equal(visaCut2.debtRemaining, "500.00");
+  assert.equal(visaCut2.real, "");
+
+  const savCut2 = cut2.items.find((it) => it.cat === "savings" && it.name === "Fondo Emergencia");
+  assert.ok(savCut2);
+  assert.equal(savCut2.pinId, "s_emer_pin");
+
+  // Check savings accumulated in cut2
+  const acc2 = getSavingsAccumulated({ periods, activePeriodId: cut2.id, item: savCut2, periodDate: cut2.date });
+  assert.equal(acc2.hasPrior, true);
+  assert.equal(acc2.priorNet, 300);
+  assert.equal(acc2.accumulatedBalance, 300);
+
+  // 2. User in Cut 2 makes an abono of $200 to Tarjeta Visa and a withdrawal of $50 from Fondo Emergencia
+  visaCut2.real = "200.00";
+  savCut2.real = "50.00";
+  savCut2.savingsKind = "withdrawal";
+
+  const dpCut2 = getDebtProgress({ periods, activePeriodId: cut2.id, item: visaCut2, periodDate: cut2.date });
+  assert.equal(dpCut2.priorPaid, 100);
+  assert.equal(dpCut2.currentPaid, 200);
+  assert.equal(dpCut2.totalPaid, 300);
+  assert.equal(dpCut2.remaining, 300);
+  assert.equal(dpCut2.isPaidOff, false);
+
+  const acc2After = getSavingsAccumulated({ periods, activePeriodId: cut2.id, item: savCut2, periodDate: cut2.date });
+  assert.equal(acc2After.priorNet, 300);
+  assert.equal(acc2After.withdrawals, 50);
+  assert.equal(acc2After.net, -50);
+  assert.equal(acc2After.accumulatedBalance, 250);
+
+  // 3. User goes back to Cut 1 and modifies the initial deposit from 300 to 400, and debt total to 700
+  cut1.items[0].debtTotal = "700.00";
+  cut1.items[1].real = "400.00";
+
+  // Re-sync
+  syncCrossPeriodDebtsAndSavings(periods);
+
+  // No duplicates created in cut2!
+  assert.equal(cut2.items.length, 2);
+
+  const dpCut2Updated = getDebtProgress({ periods, activePeriodId: cut2.id, item: visaCut2, periodDate: cut2.date });
+  assert.equal(dpCut2Updated.debtTotal, 700);
+  assert.equal(dpCut2Updated.priorPaid, 100);
+  assert.equal(dpCut2Updated.currentPaid, 200);
+  assert.equal(dpCut2Updated.totalPaid, 300);
+  assert.equal(dpCut2Updated.remaining, 400);
+
+  const acc2Updated = getSavingsAccumulated({ periods, activePeriodId: cut2.id, item: savCut2, periodDate: cut2.date });
+  assert.equal(acc2Updated.priorNet, 400);
+  assert.equal(acc2Updated.accumulatedBalance, 350);
+
+  // 4. Create Cut 3 ("08 ene 2027 — Aubergine")
+  const cut3 = {
+    id: "p_aubergine_3",
+    date: "2027-01-08",
+    title: "Aubergine",
+    items: []
+  };
+  const periods3 = [cut3, cut2, cut1];
+  syncCrossPeriodDebtsAndSavings(periods3);
+
+  assert.equal(cut3.items.length, 2);
+  const visaCut3 = cut3.items.find((it) => it.cat === "debt");
+  assert.equal(visaCut3.debtTotal, "700.00");
+  assert.equal(visaCut3.debtPriorPaid, "300.00"); // 100 in cut1 + 200 in cut2
+  assert.equal(visaCut3.debtRemaining, "400.00");
+
+  const savCut3 = cut3.items.find((it) => it.cat === "savings");
+  const acc3 = getSavingsAccumulated({ periods: periods3, activePeriodId: cut3.id, item: savCut3, periodDate: cut3.date });
+  assert.equal(acc3.priorNet, 350); // 400 - 50 = 350
+  assert.equal(acc3.accumulatedBalance, 350);
+
+  // 5. If debt is fully paid off in Cut 3 ($400) and user creates Cut 4:
+  // Since it has NO recurring pin, it stops dragging into Cut 4!
+  visaCut3.real = "400.00";
+  const cut4 = {
+    id: "p_aubergine_4",
+    date: "2027-01-22",
+    title: "Aubergine",
+    items: []
+  };
+  const periods4 = [cut4, cut3, cut2, cut1];
+  syncCrossPeriodDebtsAndSavings(periods4);
+
+  const visaCut4 = cut4.items.find((it) => it.cat === "debt" && it.name === "Tarjeta Visa");
+  assert.equal(visaCut4, undefined); // Stopped dragging because paid off & no explicit pin!
+
+  // But if explicit pin was active on another debt, it carries even when paid off:
+  cut3.items.push({
+    id: "d_pinned_paid",
+    pinId: "pin_paid_debt",
+    debtId: "debt_paid_pinned",
+    cat: "debt",
+    name: "Deuda Pinned Saldada",
+    debtTotal: "100.00",
+    budgeted: "100.00",
+    real: "100.00",
+    recurring: true,
+    purchases: []
+  });
+  syncCrossPeriodDebtsAndSavings(periods4);
+  const pinnedPaidInCut4 = cut4.items.find((it) => it.cat === "debt" && it.name === "Deuda Pinned Saldada");
+  assert.ok(pinnedPaidInCut4);
+  assert.equal(pinnedPaidInCut4.recurring, true);
+  assert.equal(pinnedPaidInCut4.debtTotal, "100.00");
+  assert.equal(pinnedPaidInCut4.debtRemaining, "0.00");
+});
+
+test("sortPeriodsByDateDesc and normalizeImportedState sort periods chronologically newest-first with deterministic tie-breakers", () => {
+  const unordered = [
+    { id: "p_1700000000001", date: "2026-12-04", title: "Corte 4 dic" },
+    { id: "p_1700000000003", date: "2026-12-25", title: "Navidad" },
+    { id: "p_1700000000002", date: "2026-12-11", title: "Quincena 11" }
+  ];
+
+  const sorted = sortPeriodsByDateDesc(unordered);
+  assert.deepEqual(sorted.map((p) => p.date), ["2026-12-25", "2026-12-11", "2026-12-04"]);
+
+  // Same-day tie-breaker 1: newest creation timestamp first
+  const sameDayWithTs = [
+    { id: "p_1700000001000", date: "2026-12-11", title: "Primero" },
+    { id: "p_1700000009000", date: "2026-12-11", title: "Segundo" }
+  ];
+  assert.deepEqual(sortPeriodsByDateDesc(sameDayWithTs).map((p) => p.title), ["Segundo", "Primero"]);
+
+  // Same-day tie-breaker 2: alphabetical title when no distinct creation timestamp
+  const sameDayByName = [
+    { id: "cut_b", date: "2026-12-11", title: "Quincena B" },
+    { id: "cut_a", date: "2026-12-11", title: "Quincena A" }
+  ];
+  assert.deepEqual(sortPeriodsByDateDesc(sameDayByName).map((p) => p.title), ["Quincena A", "Quincena B"]);
+
+  // Undated cuts go last
+  const withUndated = [
+    { id: "no_date", date: "", title: "Sin Fecha" },
+    { id: "dated", date: "2026-12-04", title: "Con Fecha" }
+  ];
+  assert.deepEqual(sortPeriodsByDateDesc(withUndated).map((p) => p.id), ["dated", "no_date"]);
+
+  // normalizeImportedState automatically sorts imported cuts newest-first
+  const imported = normalizeImportedState({
+    periods: [
+      { id: "p_a", date: "2026-12-04", title: "Corte 4" },
+      { id: "p_c", date: "2026-12-25", title: "Corte 25" },
+      { id: "p_b", date: "2026-12-11", title: "Corte 11" }
+    ]
+  });
+  assert.deepEqual(imported.periods.map((p) => p.date), ["2026-12-25", "2026-12-11", "2026-12-04"]);
+  assert.equal(imported.activeId, "p_c");
+});
+
+test("tax-engine, backup import/export, metadata, local save copy, and public cleanup resist empty/zero inputs cleanly", () => {
+  // Null/empty/zero safety in tax-engine
+  assert.equal(getItemRealSpent(null), 0);
+  assert.equal(getItemRealSpent({}), 0);
+  assert.deepEqual(getSavingsItemFlow(null), { deposits: 0, withdrawals: 0, net: 0 });
+  assert.deepEqual(calcEarner(null, null), { gross: 0, wages: 0, tips: 0, fit: 0, ss: 0, med: 0, sit: 0, net: 0, otHours: 0, regHours: 0 });
+
+  const zeroEarner = calcEarner({ rate: "", hours1: "", hours2: "", tips: "" }, {}, "US");
+  Object.values(zeroEarner).forEach((v) => assert.ok(Number.isFinite(v)));
+  assert.equal(zeroEarner.net, 0);
+
+  const emptyTotals = calcTotals({});
+  assert.equal(emptyTotals.proj, 0);
+  assert.equal(emptyTotals.totalRealFunds, 0);
+  assert.equal(emptyTotals.budgeted, 0);
+  assert.equal(emptyTotals.realSpent, 0);
+  assert.equal(emptyTotals.freeBalance, 0);
+
+  const zeroDebt = getDebtProgress({ periods: [], activePeriodId: "", item: { debtTotal: "0", real: "" } });
+  assert.equal(zeroDebt.debtTotal, 0);
+  assert.equal(zeroDebt.remaining, 0);
+  assert.equal(zeroDebt.progressPct, 0);
+
+  // Empty/zero backup import resilience
+  assert.equal(normalizeImportedState(null), null);
+  assert.equal(normalizeImportedState({}), null);
+  const emptyBackup = normalizeImportedState({ periods: [] });
+  assert.ok(emptyBackup);
+  assert.deepEqual(emptyBackup.periods, []);
+  assert.equal(emptyBackup.activeId, "");
+
+  const emptyPreview = buildPeriodsFromImportPreview({ sheets: [], rows: [] });
+  assert.equal(emptyPreview.incAdded, 0);
+  assert.equal(emptyPreview.expAdded, 0);
+  assert.deepEqual(emptyPreview.createdPeriods, []);
+
+  // Identity, cleanup, and local-save clarity
+  const meta = JSON.parse(fs.readFileSync("./metadata.json", "utf8"));
+  assert.equal(meta.name, "NoxBudget");
+  const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8"));
+  assert.equal(pkg.name, "noxbudget");
+  const gitignore = fs.readFileSync("./.gitignore", "utf8");
+  assert.ok(gitignore.split(/\r?\n/).some((line) => line.trim() === ".aistudio/"));
+  assert.equal(fs.existsSync("./public/assets/aistudio"), false);
+  const swCode = fs.readFileSync("./public/sw.js", "utf8");
+  assert.equal(swCode.includes("aistudio"), false);
+  assert.equal(swCode.includes("localStorage"), false);
+  assert.equal(I18N.es.saved, "Guardado local");
+  assert.equal(I18N.en.saved, "Saved locally");
+});
