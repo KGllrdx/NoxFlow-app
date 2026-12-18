@@ -1,3 +1,8 @@
+/*!
+ * NoxBudget (formerly NoxFlow) — © 2026 Keith Alejandro Gallardo Iturbe (@KGllrdx)
+ * All rights reserved. Unauthorized copying or redistribution is prohibited.
+ */
+
 import {
   STORAGE_KEY,
   ACCENT_PALETTE,
