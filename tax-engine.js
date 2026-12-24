@@ -1,3 +1,10 @@
+/**
+ * NoxBudget (NoxFlow-app)
+ * Author / Architect: Keith Alejandro Gallardo Iturbe
+ * Development Assistance: Gemini / Google AI Studio
+ * License: See LICENSE
+ */
+
 import { US_STATES, effectiveCountry, getLocalTodayISO, num, parseHours } from "./config.js";
 
 /**

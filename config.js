@@ -1252,8 +1252,53 @@ export function trKey(k, lang) {
 
 export function num(v) {
   if (typeof v === "number") return isFinite(v) ? v : 0;
-  const s = String(v || "").replace(/[^0-9.-]/g, "");
-  const n = parseFloat(s);
+  let raw = String(v == null ? "" : v).trim();
+  if (!raw) return 0;
+  // Strip currency word prefixes followed by whitespace (e.g. "Bs. 32,11", "S/. 10,50")
+  raw = raw.replace(/^[A-Za-z]{1,4}[./]{1,2}\s+/, "");
+  const stripped = raw.replace(/^[^0-9.,+-]+/, "").replace(/[^0-9.,]+$/, "");
+  if (!stripped) return 0;
+  const neg = stripped.startsWith("-");
+  let s = stripped.replace(/[^0-9.,]/g, "");
+  if (!s) return 0;
+
+  const lastComma = s.lastIndexOf(",");
+  const lastDot = s.lastIndexOf(".");
+
+  if (lastComma !== -1 && lastDot !== -1) {
+    // Both separators present: whichever appears last is the decimal separator.
+    if (lastComma > lastDot) {
+      s = s.replace(/\./g, "").replace(",", ".");
+    } else {
+      s = s.replace(/,/g, "");
+    }
+  } else if (lastComma !== -1) {
+    const commaCount = (s.match(/,/g) || []).length;
+    const decPart = s.slice(lastComma + 1);
+    const isStrictThousands = commaCount >= 2
+      ? /^\d{1,3}(,\d{3})+$/.test(s)
+      : /^[1-9]\d{0,2},\d{3}$/.test(s);
+    if (isStrictThousands) {
+      s = s.replace(/,/g, "");
+    } else if (commaCount === 1) {
+      s = s.replace(",", ".");
+    } else {
+      const intPart = s.slice(0, lastComma).replace(/,/g, "");
+      s = `${intPart}.${decPart}`;
+    }
+  } else if (lastDot !== -1) {
+    const dotCount = (s.match(/\./g) || []).length;
+    if (dotCount >= 2) {
+      if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
+        s = s.replace(/\./g, "");
+      } else {
+        const intPart = s.slice(0, lastDot).replace(/\./g, "");
+        s = `${intPart}.${s.slice(lastDot + 1)}`;
+      }
+    }
+  }
+
+  const n = parseFloat(neg ? `-${s}` : s);
   return isFinite(n) ? n : 0;
 }
 

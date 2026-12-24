@@ -1,3 +1,10 @@
+/**
+ * NoxBudget (NoxFlow-app)
+ * Author / Architect: Keith Alejandro Gallardo Iturbe
+ * Development Assistance: Gemini / Google AI Studio
+ * License: See LICENSE
+ */
+
 import {
   STORAGE_KEY,
   ACCENT_PALETTE,
@@ -367,7 +374,8 @@ function isNumericLike(val) {
   if (!s || isSpreadsheetErrorCell(s)) return false;
   if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(s)) return false;
   if (/^\d{1,2}[-/]\d{1,2}[-/]\d{2,4}$/.test(s)) return false;
-  return /^[+-]?[$€£¥Bs.\s]*[\d,]+(\.\d+)?%?$/.test(s) && /\d/.test(s);
+  if (/^\d{1,2}\.\d{1,2}\.\d{2,4}$/.test(s)) return false;
+  return /^[+-]?(?:[A-Za-z]{1,4}[./]{1,2}\s*|[$€£¥\s])*[\d.,]+%?$/.test(s) && /\d/.test(s) && !/^[+-]?[.,]+%?$/.test(s);
 }
 
 const MONTH_NAME_MAP = {

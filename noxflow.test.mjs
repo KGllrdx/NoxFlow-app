@@ -1435,7 +1435,7 @@ test("PWA manifest.json and sw.js include required metadata, icon resolutions, a
 
   const swCode = fs.readFileSync("./public/sw.js", "utf8");
   assert.ok(swCode.includes("CACHE_VERSION"));
-  assert.ok(swCode.includes("noxbudget-v13-pwa-3"));
+  assert.ok(swCode.includes("noxbudget-v13-pwa-4"));
   const iconSvg = fs.readFileSync("./public/icon.svg", "utf8");
   assert.ok(iconSvg.includes(">NB<"));
   assert.equal(iconSvg.includes(">NF<"), false);
@@ -1874,5 +1874,51 @@ test("evaluateBudgetTabSwipe enforces deliberate horizontal threshold, axis rati
   assert.equal(evaluateBudgetTabSwipe({ startX: 200, startY: 200, endX: 120, endY: 270, currentIndex: 1 }), null);
   assert.equal(evaluateBudgetTabSwipe({ startX: 200, startY: 200, endX: 190, endY: 320, currentIndex: 1 }), null);
 });
+
+test("num parses comma-decimal, mixed separators, strict thousands, and purchase totals accurately", () => {
+  // Comma decimal entries
+  assert.equal(num("32,11"), 32.11);
+  assert.equal(num("32,5"), 32.5);
+  assert.equal(num("0,99"), 0.99);
+  assert.equal(num(",50"), 0.5);
+  assert.equal(num("32,"), 32);
+  assert.equal(num("0,125"), 0.125);
+  assert.equal(num("-32,11"), -32.11);
+  assert.equal(num("Bs. 32,11"), 32.11);
+  assert.equal(num("€ 15,75"), 15.75);
+
+  // Both comma and dot present: last separator is decimal
+  assert.equal(num("1.234,56"), 1234.56);
+  assert.equal(num("1,234.56"), 1234.56);
+  assert.equal(num("1.234.567,89"), 1234567.89);
+  assert.equal(num("1,234,567.89"), 1234567.89);
+
+  // Strict thousands grouping
+  assert.equal(num("1,200"), 1200);
+  assert.equal(num("1,000,000"), 1000000);
+  assert.equal(num("-1,200"), -1200);
+  assert.equal(num("1.000.000"), 1000000);
+
+  // Standard dots and empty/invalid inputs
+  assert.equal(num("32.11"), 32.11);
+  assert.equal(num(".5"), 0.5);
+  assert.equal(num("12.345"), 12.345);
+  assert.equal(num(""), 0);
+  assert.equal(num(null), 0);
+  assert.equal(num(","), 0);
+  assert.equal(num("."), 0);
+
+  // Real (Auto) sums comma-decimal purchase line items accurately
+  const item = {
+    cat: "variable",
+    purchases: [
+      { id: "p1", amount: "32,11" },
+      { id: "p2", amount: "7,89" }
+    ]
+  };
+  assert.equal(getItemRealSpent(item), 40);
+  assert.equal(item.real, "40.00");
+});
+
 
 
