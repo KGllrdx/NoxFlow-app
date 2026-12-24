@@ -1,10 +1,10 @@
 {
-  "id": "/NoxFlow-app/",
+  "id": "./",
   "name": "NoxBudget",
   "short_name": "NoxBudget",
   "description": "Finanzas personales, calculadora de nómina multi-país y presupuestos por fecha.",
-  "start_url": "/NoxFlow-app/",
-  "scope": "/NoxFlow-app/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#0d1017",
   "theme_color": "#7851A9",

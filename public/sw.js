@@ -1,4 +1,5 @@
-const CACHE_VERSION = "noxbudget-v13-pwa-1";
+// Bump on each GitHub Pages (/NoxFlow-app/) deploy to invalidate stale app-shell caches without touching saved user data.
+const CACHE_VERSION = "noxbudget-v13-pwa-4";
 const CORE_ASSETS = [
   "./",
   "./index.html",
