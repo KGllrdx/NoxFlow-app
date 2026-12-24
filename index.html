@@ -1,9 +1,6 @@
 <!DOCTYPE html>
 <html lang="es" data-theme="light">
 <head>
-  <!-- NoxBudget (formerly NoxFlow) — © 2026 Keith Alejandro Gallardo Iturbe (@KGllrdx). All rights reserved. -->
-  <meta name="author" content="Keith Alejandro Gallardo Iturbe (KGllrdx)" />
-
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
   <title>NoxBudget</title>
@@ -17,10 +14,10 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="NoxBudget" />
-    <link rel="manifest" href="./public/manifest.json" />
-  <link rel="icon" type="image/svg+xml" href="./public/icon.svg" />
-  <link rel="apple-touch-icon" href="./public/apple-touch-icon.png" />
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" defer></script>
 </head>
 <body>
@@ -257,6 +254,16 @@
         </div>
 
         <div id="budgetDataWrap">
+          <!-- Budget View Sub-Tabs -->
+          <div id="budgetSubTabBar" class="budget-subtabs" role="tablist" aria-label="Budget sections">
+            <span id="budgetSubTabIndicator" class="budget-subtab-indicator" aria-hidden="true"></span>
+            <button type="button" id="budgetSubTabOverview" class="budget-subtab-btn is-active" role="tab" aria-selected="true" aria-controls="budgetPanelOverview" data-action="set-budget-subtab" data-subtab="overview">Resumen y Fondos</button>
+            <button type="button" id="budgetSubTabExpenses" class="budget-subtab-btn" role="tab" aria-selected="false" aria-controls="budgetPanelExpenses" data-action="set-budget-subtab" data-subtab="expenses">Gastos y Reparto</button>
+            <button type="button" id="budgetSubTabInsights" class="budget-subtab-btn" role="tab" aria-selected="false" aria-controls="budgetPanelInsights" data-action="set-budget-subtab" data-subtab="insights">Análisis</button>
+          </div>
+
+          <!-- SUB-TAB 1: OVERVIEW & FUNDS -->
+          <div id="budgetPanelOverview" class="budget-subpanel" role="tabpanel" aria-labelledby="budgetSubTabOverview" data-budget-panel="overview">
           <!-- Step 1: Active Period Selector (Natural Date Format + Clean 2-Row Layout) -->
           <div id="tourCardPeriod" class="card">
             <div class="period-header-stack">
@@ -407,82 +414,108 @@
             <div class="kpi-card">
               <div id="kpiRealLbl" class="kpi-lbl">Fondos Reales (Banco)</div>
               <div id="realFundsVal" class="kpi-val" style="color:var(--green);">$0.00</div>
-              <div id="kpiRealSub" class="hint-txt" style="margin-top:4px;">Efectivo depositado</div>
+              <div id="kpiRealDelta" class="kpi-delta is-neutral">$0.00 vs. proyectado</div>
+              <div id="kpiRealSub" class="hint-txt" style="margin-top:3px;">Depósito recibido + extras</div>
             </div>
           </div>
+          </div><!-- /#budgetPanelOverview -->
 
-          <!-- Step 4: Responsibility Split (>= 2 active people) -->
-          <div id="splitCard" class="card hidden">
-            <div class="sec-head" style="cursor:pointer;" data-action="toggle-split">
-              <div style="min-width:0; flex:1 1 200px;">
-                <div id="secSplitTitle" class="sec-title">Reparto de Responsabilidad</div>
-                <div id="secSplitSub" class="topbar-sub">Divide los gastos compartidos según los ingresos activos</div>
-              </div>
-              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <select id="splitBaseSelect" class="select" style="width:auto; font-size:12px;" onclick="event.stopPropagation()" aria-label="Base de reparto">
-                  <option id="optBaseBud" value="budgeted">Sobre Presupuestado</option>
-                  <option id="optBaseReal" value="real">Sobre Gastado Real</option>
-                </select>
-                <button type="button" class="chev-btn" id="chevSplitBtn" data-action="toggle-split" aria-label="Toggle split">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-                </button>
-              </div>
-            </div>
-            <div id="splitBody" style="margin-top:12px;">
-              <div style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
-                <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="proportional" id="btnSplitProp">Proporcional al Ingreso</button>
-                <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="equal" id="btnSplitEq">50% / 50%</button>
-                <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="custom" id="btnSplitCust">Manual %</button>
-              </div>
-              <div id="splitGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:10px;"></div>
-            </div>
-          </div>
-
-          <!-- Step 5: Budget Category Blocks -->
-          <div id="tourCardBlocks">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
-              <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                <button type="button" class="btn-secondary" data-action="set-cattab" data-tab="all" id="tabAll">Todas</button>
-                <button type="button" class="btn-secondary" data-action="set-cattab" data-tab="fixed" id="tabFixed">1. Fijos</button>
-                <button type="button" class="btn-secondary" data-action="set-cattab" data-tab="variable" id="tabVar">2. Variables</button>
-                <button type="button" class="btn-secondary" data-action="set-cattab" data-tab="debt" id="tabDebt">3. Deudas</button>
-                <button type="button" class="btn-secondary" data-action="set-cattab" data-tab="savings" id="tabSav">4. Ahorros</button>
-              </div>
-              <div style="display:flex; gap:6px;">
-                <button type="button" class="btn-secondary" style="font-size:11.5px;" data-action="expand-all" id="btnExpAll">Expandir</button>
-                <button type="button" class="btn-secondary" style="font-size:11.5px;" data-action="collapse-all" id="btnColAll">Contraer</button>
-              </div>
-            </div>
-            <div id="blocksContainer"></div>
-          </div>
-
-          <!-- Step 6: Category Progress Chart & Final Cut Results Summary -->
-          <div id="tourCardResults" class="card">
-            <div class="sec-head" style="margin-bottom:4px;">
-              <div>
-                <div id="resSecTitle" class="sec-title">Resultados y Avance por Categoría</div>
-                <div id="resSecSub" class="topbar-sub">Comparativa en tiempo real de Presupuestado vs. Gastado Real y distribución del corte</div>
-              </div>
-              <span id="resOverallBadge" class="badge-soft">0% ejecutado</span>
-            </div>
-
-            <div class="results-grid">
-              <div id="resultsCatBars" style="display:flex; flex-direction:column; gap:10px;"></div>
-
-              <div class="donut-panel">
-                <div class="ring-wrap" style="width:176px; height:176px;">
-                  <svg id="resultsDonutSvg" width="176" height="176" viewBox="0 0 176 176"></svg>
-                  <div class="ring-center">
-                    <div id="donutCenterLbl" style="font-size:10.5px; font-weight:800; text-transform:uppercase; color:var(--text-muted);">Gastado</div>
-                    <div id="donutCenterVal" style="font-size:18px; font-weight:900; letter-spacing:-0.02em;">$0.00</div>
-                  </div>
+          <!-- SUB-TAB 2: EXPENSES & SPLIT -->
+          <div id="budgetPanelExpenses" class="budget-subpanel hidden" role="tabpanel" aria-labelledby="budgetSubTabExpenses" data-budget-panel="expenses">
+            <!-- Step 5: Budget Category Blocks -->
+            <div id="tourCardBlocks">
+              <div class="cat-toolbar">
+                <div class="cat-chips-row">
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="all" id="tabAll">Todas</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="fixed" id="tabFixed">1. Fijos</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="variable" id="tabVar">2. Variables</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="debt" id="tabDebt">3. Deudas</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="savings" id="tabSav">4. Ahorros</button>
                 </div>
-                <div id="resultsDonutLegend" class="legend-grid"></div>
+                <div class="cat-collapse-row">
+                  <button type="button" class="btn-secondary cat-util-btn" data-action="expand-all" id="btnExpAll">Expandir</button>
+                  <button type="button" class="btn-secondary cat-util-btn" data-action="collapse-all" id="btnColAll">Contraer</button>
+                </div>
+              </div>
+              <div id="blocksContainer"></div>
+            </div>
+
+            <!-- Step 4: Responsibility Split (>= 2 active people) -->
+            <div id="splitCard" class="card hidden">
+              <div class="sec-head" style="cursor:pointer;" data-action="toggle-split">
+                <div style="min-width:0; flex:1 1 200px;">
+                  <div id="secSplitTitle" class="sec-title">Reparto de Responsabilidad</div>
+                  <div id="secSplitSub" class="topbar-sub">Divide los gastos compartidos según los ingresos activos</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <select id="splitBaseSelect" class="select" style="width:auto; font-size:12px;" onclick="event.stopPropagation()" aria-label="Base de reparto">
+                    <option id="optBaseBud" value="budgeted">Sobre Presupuestado</option>
+                    <option id="optBaseReal" value="real">Sobre Gastado Real</option>
+                  </select>
+                  <button type="button" class="chev-btn" id="chevSplitBtn" data-action="toggle-split" aria-label="Toggle split">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div id="splitBody" style="margin-top:12px;">
+                <div style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
+                  <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="proportional" id="btnSplitProp">Proporcional al Ingreso</button>
+                  <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="equal" id="btnSplitEq">50% / 50%</button>
+                  <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="custom" id="btnSplitCust">Manual %</button>
+                </div>
+                <div id="splitGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:10px;"></div>
+              </div>
+            </div>
+          </div><!-- /#budgetPanelExpenses -->
+
+          <!-- SUB-TAB 3: INSIGHTS -->
+          <div id="budgetPanelInsights" class="budget-subpanel hidden" role="tabpanel" aria-labelledby="budgetSubTabInsights" data-budget-panel="insights">
+            <!-- Step 6: Category Progress Chart & Dual Donut -->
+            <div id="tourCardResults" class="card">
+              <div class="sec-head" style="margin-bottom:4px;">
+                <div>
+                  <div id="resSecTitle" class="sec-title">Resultados y Avance por Categoría</div>
+                  <div id="resSecSub" class="topbar-sub">Doble anillo comparativo: Proyectado / Plan (exterior) vs. Gasto Real (interior)</div>
+                </div>
+                <span id="resOverallBadge" class="badge-soft">0% ejecutado</span>
+              </div>
+
+              <div class="results-grid">
+                <div id="resultsCatBars" style="display:flex; flex-direction:column; gap:10px;"></div>
+
+                <div class="donut-panel">
+                  <div id="resultsDonutScaleKey" class="donut-scale-key"></div>
+                  <div class="ring-wrap ring-wrap-dual">
+                    <svg id="resultsDonutSvg" width="196" height="196" viewBox="0 0 200 200" role="img" aria-label="Projected vs Actual spending chart"></svg>
+                    <div class="ring-center ring-center-dual">
+                      <div id="donutCenterLbl" class="donut-center-lbl">Gastado</div>
+                      <div id="donutCenterVal" class="donut-center-val">$0.00</div>
+                      <div id="donutCenterSub" class="donut-center-sub hidden"></div>
+                    </div>
+                  </div>
+                  <div id="resultsDonutEmptyHint" class="donut-empty-hint hidden">Sin registros aún</div>
+                  <div id="resultsDonutLegend" class="legend-grid"></div>
+                </div>
               </div>
             </div>
 
-            <div id="finalMetricsStrip" class="final-metrics-strip"></div>
-          </div>
+            <!-- 8-Card Summary Grid -->
+            <div id="tourCardSummaryGrid" class="card summary-grid-card">
+              <div id="summaryGridCaption" class="hint-txt summary-grid-caption">Las métricas de gasto y variación reflejan los registros de Gastos y Reparto.</div>
+              <div id="finalMetricsStrip" class="final-metrics-strip"></div>
+            </div>
+
+            <!-- Quick Comparison Notes -->
+            <div id="insightsNotesCard" class="card">
+              <div class="sec-head" style="margin-bottom:8px;">
+                <div>
+                  <div id="insightsNotesTitle" class="sec-title">Notas de Comparación Rápida</div>
+                  <div id="insightsNotesSub" class="topbar-sub">Lectura rápida de tu corte frente al plan y los fondos reales</div>
+                </div>
+              </div>
+              <div id="insightsNotesList" class="insights-notes-list"></div>
+            </div>
+          </div><!-- /#budgetPanelInsights -->
         </div>
       </section>
 
@@ -1052,6 +1085,29 @@
     </div>
   </div>
 
+  <!-- COMPACT STICKY PERIOD SUMMARY BAR (SCROLL TRIGGERED ON BUDGET VIEW) -->
+  <div id="stickyPeriodBar" class="sticky-period-bar" aria-hidden="true">
+    <div class="sticky-period-inner">
+      <div class="sticky-period-title-wrap">
+        <span id="stickyPeriodName" class="sticky-period-name">—</span>
+      </div>
+      <div class="sticky-period-metrics">
+        <div class="sticky-metric">
+          <span id="stickyActFundsLbl" class="sticky-metric-lbl">Fondos</span>
+          <span id="stickyActFundsVal" class="sticky-metric-val is-green">$0.00</span>
+        </div>
+        <div class="sticky-metric">
+          <span id="stickyActSpendLbl" class="sticky-metric-lbl">Gastado</span>
+          <span id="stickyActSpendVal" class="sticky-metric-val">$0.00</span>
+        </div>
+        <div class="sticky-metric">
+          <span id="stickyFreeBalLbl" class="sticky-metric-lbl">Libre</span>
+          <span id="stickyFreeBalVal" class="sticky-metric-val is-green">$0.00</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- FLOATING TOP-LEFT MENU BUTTON (SCROLL TRIGGERED) -->
   <button type="button" id="floatingMenuBtn" class="floating-menu-btn" data-action="toggle-sidebar" aria-label="Abrir menú lateral" aria-hidden="true" tabindex="-1">
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true">
@@ -1105,6 +1161,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

@@ -1,8 +1,3 @@
-/*!
- * NoxBudget (formerly NoxFlow) — © 2026 Keith Alejandro Gallardo Iturbe (@KGllrdx)
- * All rights reserved. Unauthorized copying or redistribution is prohibited.
- */
-
 export const STORAGE_KEY = "noxflow_v7_state";
 
 export const ACCENT_PALETTE = [
@@ -230,11 +225,45 @@ export function evaluateLeftEdgeSwipe({
   return "track";
 }
 
+export function evaluateBudgetTabSwipe({
+  startX = 0,
+  startY = 0,
+  endX = 0,
+  endY = 0,
+  currentIndex = 0,
+  tabCount = 3,
+  minDistance = 60,
+  axisRatio = 1.4
+} = {}) {
+  const sx = Number(startX);
+  const sy = Number(startY);
+  const ex = Number(endX);
+  const ey = Number(endY);
+  const idx = Number(currentIndex);
+  const count = Number(tabCount);
+  if (
+    !Number.isFinite(sx) || !Number.isFinite(sy) ||
+    !Number.isFinite(ex) || !Number.isFinite(ey) ||
+    !Number.isFinite(idx) || !Number.isFinite(count) || count < 2
+  ) {
+    return null;
+  }
+  const dx = ex - sx;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(ey - sy);
+  if (absX <= minDistance || absX <= absY * axisRatio) return null;
+  const nextIdx = dx < 0 ? idx + 1 : idx - 1;
+  if (nextIdx < 0 || nextIdx >= count || nextIdx === idx) return null;
+  return nextIdx;
+}
+
 export function computeResultsChartSummary(tot = {}) {
   const budgeted = Math.max(0, Number(tot.budgeted) || 0);
   const realSpent = Math.max(0, Number(tot.realSpent) || 0);
   const remaining = Math.max(0, +(budgeted - realSpent).toFixed(2));
   const totalForRing = Math.max(budgeted, realSpent);
+  // Reference scale for the dual donut: Projected / Budgeted plan when defined, else actual spent.
+  const referenceTotal = budgeted > 0 ? budgeted : realSpent;
   const cats = ["fixed", "variable", "debt", "savings"];
   const catSummary = tot.catSummary || {};
   const segments = cats.map((cat) => {
@@ -243,15 +272,161 @@ export function computeResultsChartSummary(tot = {}) {
     const pct = totalForRing > 0 ? Math.round((val / totalForRing) * 100) : 0;
     return { key: cat, value: +val.toFixed(2), pct };
   });
+  const dualSegments = cats.map((cat) => {
+    const cs = catSummary[cat] || {};
+    const projected = Math.max(0, Number(cs.bud) || 0);
+    const actual = Math.max(0, Number(cs.real) || 0);
+    const outerPct = referenceTotal > 0 ? Math.round((projected / referenceTotal) * 100) : 0;
+    const actualPctOfRef = referenceTotal > 0 ? Math.round((actual / referenceTotal) * 100) : 0;
+    const actualPctOfPlan = projected > 0 ? Math.round((actual / projected) * 100) : (actual > 0 ? 100 : 0);
+    const isOverBudget = cat !== "savings" && actual > projected;
+    const overBy = isOverBudget ? +(actual - projected).toFixed(2) : 0;
+    const hasEntries = projected > 0 || actual > 0;
+    return {
+      key: cat,
+      projected: +projected.toFixed(2),
+      actual: +actual.toFixed(2),
+      outerPct,
+      actualPctOfRef,
+      actualPctOfPlan,
+      isOverBudget,
+      overBy,
+      hasEntries
+    };
+  });
   const remainingPct = totalForRing > 0 ? Math.round((remaining / totalForRing) * 100) : 0;
+  const overBudgetCats = dualSegments.filter((s) => s.isOverBudget).map((s) => s.key);
+  const isTotalOverBudget = budgeted > 0 && realSpent > budgeted;
+  const hasAnyEntries = budgeted > 0 || realSpent > 0;
+  const innerTotalScaledPct = referenceTotal > 0 ? Math.round((realSpent / referenceTotal) * 100) : 0;
   return {
     budgeted: +budgeted.toFixed(2),
     realSpent: +realSpent.toFixed(2),
     remaining,
     remainingPct,
     totalForRing: +totalForRing.toFixed(2),
-    segments
+    referenceTotal: +referenceTotal.toFixed(2),
+    innerTotalScaledPct,
+    isTotalOverBudget,
+    overBudgetCats,
+    hasAnyEntries,
+    segments,
+    dualSegments
   };
+}
+
+export const BUDGET_SUB_TABS = ["overview", "expenses", "insights"];
+
+export function normalizeBudgetSubTab(raw) {
+  return BUDGET_SUB_TABS.includes(raw) ? raw : "overview";
+}
+
+export function resolveTourBudgetSubTab(prepare) {
+  if (
+    prepare === "category-header" ||
+    prepare === "collapse-controls" ||
+    prepare === "expense-card" ||
+    prepare === "pin-panel" ||
+    prepare === "purchases" ||
+    prepare === "savings-and-fab"
+  ) {
+    return "expenses";
+  }
+  if (prepare === "results") return "insights";
+  return "overview";
+}
+
+export function buildInsightsNotes(tot = {}, chart = {}, lang = "es", fmt = (v) => `$${Number(v || 0).toFixed(2)}`) {
+  const isEn = lang === "en";
+  const catNames = isEn
+    ? { fixed: "Fixed", variable: "Variable", debt: "Debt", savings: "Savings" }
+    : { fixed: "Fijos", variable: "Variables", debt: "Deudas", savings: "Ahorros" };
+  const notes = [];
+
+  const delta = Number(tot.actualFundsDelta) || 0;
+  const proj = Number(tot.proj) || 0;
+  const totalRealFunds = Number(tot.totalRealFunds) || 0;
+  if (proj > 0 || totalRealFunds > 0) {
+    if (Math.abs(delta) < 0.005) {
+      notes.push({
+        tone: "neutral",
+        label: isEn ? "Funds vs. Projection" : "Fondos vs. Proyección",
+        text: isEn ? "Actual funds match your projected income exactly." : "Los fondos reales coinciden exactamente con lo proyectado."
+      });
+    } else if (delta > 0) {
+      notes.push({
+        tone: "good",
+        label: isEn ? "Funds vs. Projection" : "Fondos vs. Proyección",
+        text: isEn
+          ? `${fmt(delta)} above projected funds.`
+          : `${fmt(delta)} por encima de lo proyectado.`
+      });
+    } else {
+      notes.push({
+        tone: "warn",
+        label: isEn ? "Funds vs. Projection" : "Fondos vs. Proyección",
+        text: isEn
+          ? `${fmt(Math.abs(delta))} below projected funds.`
+          : `${fmt(Math.abs(delta))} por debajo de lo proyectado.`
+      });
+    }
+  }
+
+  const dual = Array.isArray(chart.dualSegments) ? chart.dualSegments : [];
+  const overSegs = dual.filter((s) => s.isOverBudget);
+  if (overSegs.length > 0) {
+    const details = overSegs.map((s) => `${catNames[s.key] || s.key} (+${fmt(s.overBy)})`).join(", ");
+    notes.push({
+      tone: "over",
+      label: isEn ? "Over Budget" : "Sobre Presupuesto",
+      text: isEn
+        ? `Exceeding plan in: ${details}.`
+        : `Excedido sobre el plan en: ${details}.`
+    });
+  } else if (chart.hasAnyEntries && Number(tot.budgeted) > 0) {
+    notes.push({
+      tone: "good",
+      label: isEn ? "Budget Discipline" : "Control del Plan",
+      text: isEn
+        ? "All spending categories remain within their planned allocations."
+        : "Todas las categorías se mantienen dentro de lo presupuestado."
+    });
+  }
+
+  const topSpend = dual.slice().sort((a, b) => (b.actual || 0) - (a.actual || 0))[0];
+  if (topSpend && topSpend.actual > 0 && Number(tot.realSpent) > 0) {
+    const share = Math.round((topSpend.actual / Number(tot.realSpent)) * 100);
+    notes.push({
+      tone: "neutral",
+      label: isEn ? "Top Category" : "Mayor Categoría",
+      text: isEn
+        ? `${catNames[topSpend.key] || topSpend.key} accounts for ${share}% of actual spend (${fmt(topSpend.actual)}).`
+        : `${catNames[topSpend.key] || topSpend.key} representa el ${share}% del gasto real (${fmt(topSpend.actual)}).`
+    });
+  }
+
+  if (totalRealFunds > 0) {
+    const rate = Number(tot.savingsRate) || 0;
+    const rateTxt = Number.isInteger(rate) ? `${rate}%` : `${rate.toFixed(1)}%`;
+    notes.push({
+      tone: rate > 0 ? "good" : "neutral",
+      label: isEn ? "Savings Pace" : "Ritmo de Ahorro",
+      text: isEn
+        ? `You are saving ${rateTxt} of actual funds (${fmt(tot.catSummary && tot.catSummary.savings ? tot.catSummary.savings.real : 0)}).`
+        : `Estás ahorrando el ${rateTxt} de tus fondos reales (${fmt(tot.catSummary && tot.catSummary.savings ? tot.catSummary.savings.real : 0)}).`
+    });
+  }
+
+  if (notes.length === 0) {
+    notes.push({
+      tone: "neutral",
+      label: isEn ? "Quick Notes" : "Notas Rápidas",
+      text: isEn
+        ? "Add income or expense entries to unlock live comparison notes."
+        : "Añade ingresos o gastos para ver notas comparativas en vivo."
+    });
+  }
+  return notes;
 }
 
 export function evaluatePwaInstallState({
@@ -569,9 +744,9 @@ export const I18N = {
     secExtraTitle: "Ingresos Extra / Saldos / Reembolsos",
     btnAddExtra: "Añadir",
     secExtraSub: "Saldo previo en cuenta, deudas cobradas o bonos",
-    kpiProjLbl: "Fondos Proyectados", kpiProjSub: "Nómina + Ingresos extra",
-    kpiRealLbl: "Fondos Reales (Banco)", kpiRealSubDefault: "Efectivo depositado",
-    kpiSpentLbl: "Total Gastado Real",
+    kpiProjLbl: "Fondos Proyectados", kpiProjSub: "Nómina + extra estimado",
+    kpiRealLbl: "Fondos Reales (Banco)", kpiRealSubDefault: "Depósito recibido + extras",
+    kpiSpentLbl: "Gasto Real",
     kpiFreeLbl: "Balance Libre", kpiFreeSub: "vs. Fondos Reales",
     secSplitTitle: "Reparto de Responsabilidad",
     secSplitSub: "Divide los gastos compartidos según los ingresos activos",
@@ -580,8 +755,41 @@ export const I18N = {
     tabAll: "Todas", tabFixed: "1. Fijos", tabVar: "2. Variables", tabDebt: "3. Deudas", tabSav: "4. Ahorros",
     btnExpAll: "Expandir", btnColAll: "Contraer",
     resSecTitle: "Resultados y Avance por Categoría",
-    resSecSub: "Comparativa en tiempo real de Presupuestado vs. Gastado Real y distribución del corte",
+    resSecSub: "Doble anillo comparativo: Proyectado / Plan (exterior) vs. Gasto Real (interior)",
     donutCenterLbl: "Gastado",
+    donutOuterLbl: "Exterior: Plan / Proy.",
+    donutInnerLbl: "Interior: Real",
+    donutLegendColHdr: "Real / Proyectado",
+    donutNoEntries: "Sin registros aún",
+    donutOverTag: "Excedido",
+    sumProjFunds: "Fondos Proyectados",
+    sumProjSub: "Nómina esperada + extra est.",
+    sumActFunds: "Fondos Reales",
+    sumVsProj: "vs. proyectado",
+    sumBudgeted: "Presupuestado",
+    sumBudgetedSub: "Asignaciones planeadas",
+    sumActSpend: "Gasto Real",
+    sumActSpendSub: "Registrado / comprometido",
+    sumRemPlan: "Restante vs. Plan",
+    sumRemPlanSub: "Presupuestado − Gasto Real",
+    sumFreeBal: "Balance Libre",
+    sumFreeBalSub: "Fondos Reales − Gasto Real",
+    sumSavRate: "Tasa de Ahorro",
+    sumSavRateEmpty: "Sin fondos reales aún",
+    sumVarStatus: "Variación / Estado",
+    statusUnderPlan: "Bajo el plan",
+    statusOnPlan: "En plan",
+    statusOverPlan: "Sobre el plan",
+    statusNoPlan: "Sin plan",
+    subTabOverview: "Resumen y Fondos",
+    subTabExpenses: "Gastos y Reparto",
+    subTabInsights: "Análisis",
+    stickyActFunds: "Fondos",
+    stickyActSpend: "Gastado",
+    stickyFreeBal: "Libre",
+    insightsNotesTitle: "Notas de Comparación Rápida",
+    insightsNotesSub: "Lectura rápida de tu corte frente al plan y los fondos reales",
+    summaryGridCaption: "Las métricas de gasto y variación reflejan los registros de Gastos y Reparto.",
     histTitle: "Registro por Fechas", btnHistAnnual: "Reporte Completo", btnHistNew: "Nuevo Corte",
     phHistSearch: "Buscar por fecha, mes (ej. Diciembre) o nombre...",
     optSortDate: "Fecha", optSortName: "Nombre", optSortAmount: "Monto", lblHistDetails: "Detalles",
@@ -702,9 +910,9 @@ export const I18N = {
     secExtraTitle: "Extra Income / Balances / Reimbursements",
     btnAddExtra: "Add",
     secExtraSub: "Previous bank balance, repaid debts, or bonuses",
-    kpiProjLbl: "Projected Funds", kpiProjSub: "Payroll + Extra income",
-    kpiRealLbl: "Actual Funds (Bank)", kpiRealSubDefault: "Deposited cash",
-    kpiSpentLbl: "Total Actual Spent",
+    kpiProjLbl: "Projected Funds", kpiProjSub: "Expected payroll + est. extra",
+    kpiRealLbl: "Actual Funds (Bank)", kpiRealSubDefault: "Received deposit + extras",
+    kpiSpentLbl: "Actual Spend",
     kpiFreeLbl: "Free Balance", kpiFreeSub: "vs. Actual Funds",
     secSplitTitle: "Expense Responsibility Split",
     secSplitSub: "Divide shared expenses based on active earners' income",
@@ -713,8 +921,41 @@ export const I18N = {
     tabAll: "All", tabFixed: "1. Fixed", tabVar: "2. Variable", tabDebt: "3. Debt", tabSav: "4. Savings",
     btnExpAll: "Expand", btnColAll: "Collapse",
     resSecTitle: "Category Results & Progress",
-    resSecSub: "Real-time comparison of Budgeted vs. Actual Spent and period distribution",
+    resSecSub: "Dual ring view: Projected / Plan (outer) vs. Actual Spend (inner)",
     donutCenterLbl: "Spent",
+    donutOuterLbl: "Outer: Plan / Proj.",
+    donutInnerLbl: "Inner: Actual",
+    donutLegendColHdr: "Actual / Projected",
+    donutNoEntries: "No entries yet",
+    donutOverTag: "Over plan",
+    sumProjFunds: "Projected Funds",
+    sumProjSub: "Expected paycheck + est. extra",
+    sumActFunds: "Actual Funds",
+    sumVsProj: "vs. projected",
+    sumBudgeted: "Budgeted",
+    sumBudgetedSub: "Planned category allocations",
+    sumActSpend: "Actual Spend",
+    sumActSpendSub: "Recorded / committed",
+    sumRemPlan: "Remaining vs. Plan",
+    sumRemPlanSub: "Budgeted − Actual Spend",
+    sumFreeBal: "Free Balance",
+    sumFreeBalSub: "Actual Funds − Actual Spend",
+    sumSavRate: "Savings Rate",
+    sumSavRateEmpty: "No actual funds yet",
+    sumVarStatus: "Variance / Status",
+    statusUnderPlan: "Under Plan",
+    statusOnPlan: "On Plan",
+    statusOverPlan: "Over Plan",
+    statusNoPlan: "No Plan",
+    subTabOverview: "Overview & Funds",
+    subTabExpenses: "Expenses & Split",
+    subTabInsights: "Insights",
+    stickyActFunds: "Actual",
+    stickyActSpend: "Spent",
+    stickyFreeBal: "Free",
+    insightsNotesTitle: "Quick Comparison Notes",
+    insightsNotesSub: "Live takeaway comparing this period against plan and actual funds",
+    summaryGridCaption: "Spend and variance metrics reflect entries from Expenses & Split.",
     histTitle: "History by Date", btnHistAnnual: "Full Report", btnHistNew: "New Period",
     phHistSearch: "Search by date, month (e.g. December) or name...",
     optSortDate: "Date", optSortName: "Name", optSortAmount: "Amount", lblHistDetails: "Details",

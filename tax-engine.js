@@ -1,8 +1,3 @@
-/*!
- * NoxBudget (formerly NoxFlow) — © 2026 Keith Alejandro Gallardo Iturbe (@KGllrdx)
- * All rights reserved. Unauthorized copying or redistribution is prohibited.
- */
-
 import { US_STATES, effectiveCountry, getLocalTodayISO, num, parseHours } from "./config.js";
 
 /**
@@ -238,14 +233,23 @@ export function calcEarner(e, p, defaultCountry = "US") {
 
 /**
  * Calculates full period totals across earners, extra incomes, and expense items/sub-purchases.
+ *
+ * Carryover policy:
+ * - Any prior-period carryover field (`p.carryoverBalance`) is NOT silently mixed into `totalRealFunds`
+ *   (Actual Funds). Callers that explicitly want carryover included must pass `{ includeCarryover: true }`.
+ * - Received extra incomes (`ex.received === true`) are summed once in `extraReceivedTotal` and added to
+ *   `realFundsBase` (received paycheck deposit / base cash) with no double counting.
  */
-export function calcTotals(p, defaultCountry = "US") {
+export function calcTotals(p, defaultCountry = "US", options = {}) {
+  const includeCarryover = Boolean(options && options.includeCarryover);
   if (!p) {
     return {
       payrollNet: 0, payrollReal: 0, realFundsBase: 0,
-      extraTotal: 0, extraReceivedTotal: 0,
-      proj: 0, totalRealFunds: 0, budgeted: 0, realSpent: 0, freeBalance: 0,
-      savingsDeposits: 0, savingsWithdrawals: 0, savingsNet: 0,
+      extraTotal: 0, extraReceivedTotal: 0, carryoverBalance: 0, carryoverIncluded: includeCarryover,
+      proj: 0, totalRealFunds: 0, actualFundsDelta: 0,
+      budgeted: 0, realSpent: 0, remainingVsPlan: 0, freeBalance: 0,
+      savingsDeposits: 0, savingsWithdrawals: 0, savingsNet: 0, savingsRate: 0,
+      varianceStatus: "no_plan", variancePct: 0,
       catSummary: {
         fixed: { bud: 0, real: 0 },
         variable: { bud: 0, real: 0 },
@@ -286,9 +290,12 @@ export function calcTotals(p, defaultCountry = "US") {
     p.realFunds = 0;
   }
 
+  const carryoverBalance = +num(p.carryoverBalance).toFixed(2);
   const proj = num(p.projectedFunds);
   const realFundsBase = num(p.realFunds);
-  const totalRealFunds = realFundsBase + extraReceivedTotal;
+  // Explicit opt-in only: carryoverBalance is never silently blended into Actual Funds.
+  const totalRealFunds = +(realFundsBase + extraReceivedTotal + (includeCarryover ? carryoverBalance : 0)).toFixed(2);
+  const actualFundsDelta = +(totalRealFunds - proj).toFixed(2);
 
   let budgeted = 0;
   let ordinarySpent = 0;
@@ -327,8 +334,23 @@ export function calcTotals(p, defaultCountry = "US") {
   catSummary.savings.withdrawals = sWdr;
   catSummary.savings.net = sNet;
 
+  const budgetedFixed = +budgeted.toFixed(2);
   const realSpent = +(ordinarySpent + sPos).toFixed(2);
+  const remainingVsPlan = +(budgetedFixed - realSpent).toFixed(2);
   const freeBalance = +(totalRealFunds - realSpent).toFixed(2);
+  const savingsRate = totalRealFunds > 0 ? +((sPos / totalRealFunds) * 100).toFixed(1) : 0;
+
+  let varianceStatus = "no_plan";
+  let variancePct = 0;
+  if (budgetedFixed > 0) {
+    variancePct = Math.round(((realSpent - budgetedFixed) / budgetedFixed) * 100);
+    if (realSpent > budgetedFixed + 0.005) varianceStatus = "over";
+    else if (realSpent < budgetedFixed - 0.005) varianceStatus = "under";
+    else varianceStatus = "on_plan";
+  } else if (realSpent > 0) {
+    varianceStatus = "over";
+    variancePct = 100;
+  }
 
   return {
     payrollNet,
@@ -336,14 +358,21 @@ export function calcTotals(p, defaultCountry = "US") {
     realFundsBase,
     extraTotal,
     extraReceivedTotal,
+    carryoverBalance,
+    carryoverIncluded: includeCarryover,
     proj,
     totalRealFunds,
-    budgeted,
+    actualFundsDelta,
+    budgeted: budgetedFixed,
     realSpent,
+    remainingVsPlan,
     freeBalance,
     savingsDeposits: sDep,
     savingsWithdrawals: sWdr,
     savingsNet: sNet,
+    savingsRate,
+    varianceStatus,
+    variancePct,
     catSummary
   };
 }

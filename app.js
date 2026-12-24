@@ -1,8 +1,3 @@
-/*!
- * NoxBudget (formerly NoxFlow) — © 2026 Keith Alejandro Gallardo Iturbe (@KGllrdx)
- * All rights reserved. Unauthorized copying or redistribution is prohibited.
- */
-
 import {
   STORAGE_KEY,
   ACCENT_PALETTE,
@@ -17,7 +12,12 @@ import {
   evaluateFabVisibility,
   evaluateFloatingMenuVisibility,
   evaluateLeftEdgeSwipe,
+  evaluateBudgetTabSwipe,
   computeResultsChartSummary,
+  BUDGET_SUB_TABS,
+  normalizeBudgetSubTab,
+  resolveTourBudgetSubTab,
+  buildInsightsNotes,
   evaluatePwaInstallState,
   evaluateConnectivityState,
   CURRENCIES,
@@ -114,6 +114,7 @@ export function defaultData() {
     defaultCurrency: "",
     onboardingCompleted: false,
     view: "home",
+    budgetSubTab: "overview",
     catTab: "all",
     collapsedBlocks: {},
     payrollClosed: false,
@@ -338,6 +339,7 @@ export function normalizeImportedState(rawObj, fallbackPrefs = {}) {
   base.defaultCurrency = root.defaultCurrency || fallbackPrefs.defaultCurrency || "USD";
   base.onboardingCompleted = true;
   base.lastPayFreq = root.lastPayFreq || fallbackPrefs.lastPayFreq || "26";
+  base.budgetSubTab = normalizeBudgetSubTab(root.budgetSubTab || fallbackPrefs.budgetSubTab);
   base.pinnedMonthly = Array.isArray(root.pinnedMonthly) ? root.pinnedMonthly : [];
   base.periods = sortPeriodsByDateDesc(rawPeriods.map((per, idx) => normalizePeriodObj(per, idx)));
   syncCrossPeriodDebtsAndSavings(base.periods);
@@ -1585,6 +1587,10 @@ function initApp() {
   let topbarObserver = null;
   let fabScrollRaf = 0;
   let edgeSwipeState = null;
+  let tabSwipeState = null;
+  let prevBudgetSubTab = null;
+  let prevAnimatedPeriodId = null;
+  const lastMetricTexts = {};
   let deferredInstallPrompt = null;
   let isStandaloneApp = Boolean(
     (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches) ||
@@ -1632,7 +1638,11 @@ function initApp() {
     const fabBtn = document.getElementById("fabAddBtn");
     if (!wrap || !fabBtn) return;
 
-    const anchor = document.getElementById("fixedAddItemBtn") || document.querySelector('#blocksContainer [data-action="add-item"]');
+    const activeTab = normalizeBudgetSubTab(state.budgetSubTab);
+    const onExpensesTab = activeTab === "expenses";
+    const anchor = onExpensesTab
+      ? (document.getElementById("fixedAddItemBtn") || document.querySelector('#blocksContainer [data-action="add-item"]'))
+      : null;
     let isIntersecting = false;
     let targetTop = 1;
     if (explicitEntry && anchor && explicitEntry.target === anchor) {
@@ -1720,6 +1730,134 @@ function initApp() {
     floatBtn.classList.toggle("is-visible", shouldShow);
     floatBtn.setAttribute("aria-hidden", shouldShow ? "false" : "true");
     floatBtn.setAttribute("tabindex", shouldShow ? "0" : "-1");
+    syncStickyPeriodBarVisibility(topbarIntersecting, topbarBottom);
+  }
+
+  function syncStickyPeriodBarVisibility(topbarIntersecting = true, topbarBottom = 1) {
+    const bar = document.getElementById("stickyPeriodBar");
+    if (!bar) return;
+    const hasPeriods = Boolean(state.periods && state.periods.length > 0);
+    const shouldShow = Boolean(
+      state.onboardingCompleted &&
+      !isAnyModalOpen() &&
+      state.view === "budget" &&
+      hasPeriods &&
+      !topbarIntersecting &&
+      topbarBottom <= 0
+    );
+    bar.classList.toggle("is-visible", shouldShow);
+    bar.classList.toggle("sidebar-open", isSidebarCurrentlyOpen());
+    bar.setAttribute("aria-hidden", shouldShow ? "false" : "true");
+  }
+
+  function setMetricTextWithPulse(el, nextText, key) {
+    if (!el) return;
+    const prev = lastMetricTexts[key];
+    el.textContent = nextText;
+    lastMetricTexts[key] = nextText;
+    if (prev !== undefined && prev !== nextText && !prefersReducedMotion()) {
+      el.classList.remove("anim-metric-pulse");
+      void el.offsetWidth;
+      el.classList.add("anim-metric-pulse");
+    }
+  }
+
+  function triggerInsightsChartAnim() {
+    if (prefersReducedMotion()) return;
+    const svgEl = document.getElementById("resultsDonutSvg");
+    if (svgEl) {
+      svgEl.classList.remove("anim-donut-enter");
+      void svgEl.offsetWidth;
+      svgEl.classList.add("anim-donut-enter");
+    }
+    document.querySelectorAll("#resultsCatBars .prog-fill").forEach((barEl) => {
+      barEl.classList.remove("anim-bar-grow");
+      void barEl.offsetWidth;
+      barEl.classList.add("anim-bar-grow");
+    });
+  }
+
+  function syncBudgetSubTabIndicator() {
+    const bar = document.getElementById("budgetSubTabBar");
+    const ind = document.getElementById("budgetSubTabIndicator");
+    if (!bar || !ind) return;
+    const activeBtn = bar.querySelector(".budget-subtab-btn.is-active");
+    if (!activeBtn || activeBtn.offsetWidth <= 0) {
+      bar.classList.remove("has-indicator");
+      return;
+    }
+    ind.style.width = `${activeBtn.offsetWidth}px`;
+    ind.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+    bar.classList.add("has-indicator");
+  }
+
+  function syncStickyPeriodBar(p, tot) {
+    if (!p || !tot) return;
+    const isEn = state.lang === "en";
+    const nameEl = document.getElementById("stickyPeriodName");
+    if (nameEl) {
+      const rawTitle = (p.title || "").trim();
+      const natDate = formatNaturalDate(p.date, "short", state.lang);
+      nameEl.textContent = rawTitle ? `${rawTitle} · ${natDate}` : `${isEn ? "Untitled Budget" : "Presupuesto Sin Título"} · ${natDate}`;
+    }
+    setMetricTextWithPulse(document.getElementById("stickyActFundsVal"), fmtMoney(tot.totalRealFunds, p), "stickyFunds");
+    setMetricTextWithPulse(document.getElementById("stickyActSpendVal"), fmtMoney(tot.realSpent, p), "stickySpend");
+    const freeEl = document.getElementById("stickyFreeBalVal");
+    if (freeEl) {
+      const freeVal = Number(tot.freeBalance) || 0;
+      setMetricTextWithPulse(freeEl, `${freeVal < 0 ? "-" : ""}${fmtMoney(Math.abs(freeVal), p)}`, "stickyFree");
+      freeEl.classList.toggle("is-green", freeVal >= 0);
+      freeEl.classList.toggle("is-red", freeVal < 0);
+    }
+  }
+
+  function syncBudgetSubTabsUi(animate = false) {
+    const active = normalizeBudgetSubTab(state.budgetSubTab);
+    const prevTab = prevBudgetSubTab;
+    state.budgetSubTab = active;
+    prevBudgetSubTab = active;
+
+    const btnMap = {
+      overview: "budgetSubTabOverview",
+      expenses: "budgetSubTabExpenses",
+      insights: "budgetSubTabInsights"
+    };
+    const panelMap = {
+      overview: "budgetPanelOverview",
+      expenses: "budgetPanelExpenses",
+      insights: "budgetPanelInsights"
+    };
+
+    const prevIdx = prevTab ? BUDGET_SUB_TABS.indexOf(prevTab) : -1;
+    const nextIdx = BUDGET_SUB_TABS.indexOf(active);
+    const slideCls = nextIdx >= prevIdx ? "anim-tab-enter-next" : "anim-tab-enter-prev";
+
+    Object.keys(btnMap).forEach((key) => {
+      const isAct = key === active;
+      const btn = document.getElementById(btnMap[key]);
+      if (btn) {
+        btn.classList.toggle("is-active", isAct);
+        btn.setAttribute("aria-selected", isAct ? "true" : "false");
+      }
+      const panel = document.getElementById(panelMap[key]);
+      if (panel) {
+        panel.classList.toggle("hidden", !isAct);
+        panel.classList.remove("anim-tab-enter-next", "anim-tab-enter-prev");
+        if (isAct && animate && prevTab && prevTab !== active && !prefersReducedMotion()) {
+          void panel.offsetWidth;
+          panel.classList.add(slideCls);
+        }
+      }
+    });
+
+    const raf = typeof window !== "undefined" && window.requestAnimationFrame
+      ? window.requestAnimationFrame.bind(window)
+      : (fn) => setTimeout(fn, 16);
+    raf(() => { syncBudgetSubTabIndicator(); });
+
+    if (animate && prevTab !== active && active === "insights") {
+      raf(() => { triggerInsightsChartAnim(); });
+    }
   }
 
   function setupTopbarObserver() {
@@ -2115,6 +2253,15 @@ function initApp() {
     setTxt("resSecTitle", tr("resSecTitle"));
     setTxt("resSecSub", tr("resSecSub"));
     setTxt("donutCenterLbl", tr("donutCenterLbl"));
+    setTxt("budgetSubTabOverview", tr("subTabOverview"));
+    setTxt("budgetSubTabExpenses", tr("subTabExpenses"));
+    setTxt("budgetSubTabInsights", tr("subTabInsights"));
+    setTxt("stickyActFundsLbl", tr("stickyActFunds"));
+    setTxt("stickyActSpendLbl", tr("stickyActSpend"));
+    setTxt("stickyFreeBalLbl", tr("stickyFreeBal"));
+    setTxt("insightsNotesTitle", tr("insightsNotesTitle"));
+    setTxt("insightsNotesSub", tr("insightsNotesSub"));
+    setTxt("summaryGridCaption", tr("summaryGridCaption"));
 
     setTxt("histTitle", tr("histTitle"));
     setTxt("btnHistAnnualTxt", tr("btnHistAnnual"));
@@ -3415,16 +3562,60 @@ function initApp() {
     setupBudgetFabObserver();
   }
 
+  function syncTopFundsKpis(p, tot) {
+    const isEn = state.lang === "en";
+    const projValEl = document.getElementById("projFundsVal");
+    if (projValEl) projValEl.textContent = fmtMoney(tot.proj, p);
+    setMetricTextWithPulse(document.getElementById("realFundsVal"), fmtMoney(tot.totalRealFunds, p), "kpiReal");
+
+    const delta = Number(tot.actualFundsDelta) || 0;
+    const deltaEl = document.getElementById("kpiRealDelta");
+    if (deltaEl) {
+      deltaEl.classList.remove("is-pos", "is-neg", "is-neutral");
+      if (Math.abs(delta) < 0.005) {
+        deltaEl.classList.add("is-neutral");
+        deltaEl.textContent = `${fmtMoney(0, p)} ${tr("sumVsProj")}`;
+      } else if (delta > 0) {
+        deltaEl.classList.add("is-pos");
+        deltaEl.textContent = `+${fmtMoney(delta, p)} ${tr("sumVsProj")}`;
+      } else {
+        deltaEl.classList.add("is-neg");
+        deltaEl.textContent = `-${fmtMoney(Math.abs(delta), p)} ${tr("sumVsProj")}`;
+      }
+    }
+
+    const realSubEl = document.getElementById("kpiRealSub");
+    if (realSubEl) {
+      if (tot.extraReceivedTotal > 0) {
+        realSubEl.textContent = isEn
+          ? `Deposit ${fmtMoney(tot.realFundsBase, p)} + extras ${fmtMoney(tot.extraReceivedTotal, p)}`
+          : `Depósito ${fmtMoney(tot.realFundsBase, p)} + extras ${fmtMoney(tot.extraReceivedTotal, p)}`;
+      } else {
+        realSubEl.textContent = tr("kpiRealSubDefault");
+      }
+    }
+  }
+
+  function formatSavingsRatePct(rate) {
+    const n = Number(rate) || 0;
+    if (!Number.isFinite(n)) return "0%";
+    return Number.isInteger(n) ? `${n}%` : `${n.toFixed(1)}%`;
+  }
+
   function renderResultsSection(p, tot) {
     const cats = ["fixed", "variable", "debt", "savings"];
     const isEn = state.lang === "en";
+    const chart = computeResultsChartSummary(tot);
     const overallPct = tot.budgeted > 0 ? Math.round((tot.realSpent / tot.budgeted) * 100) : (tot.realSpent > 0 ? 100 : 0);
-    document.getElementById("resOverallBadge").textContent = overallPct + (isEn ? "% of budget used" : "% del presupuesto usado");
+    document.getElementById("resOverallBadge").textContent = tot.budgeted > 0
+      ? `${overallPct}${isEn ? "% of plan used" : "% del plan usado"}`
+      : (tot.realSpent > 0 ? (isEn ? "Unplanned spend" : "Gasto sin plan") : tr("donutNoEntries"));
 
     const barsWrap = document.getElementById("resultsCatBars");
     barsWrap.innerHTML = "";
     cats.forEach((cat) => {
       const cs = tot.catSummary[cat];
+      const hasCatEntries = cs.bud > 0 || cs.real > 0;
       const pct = cs.bud > 0 ? Math.round((cs.real / cs.bud) * 100) : (cs.real > 0 ? 100 : 0);
       const barWidth = Math.min(100, pct);
       const diff = cs.bud - cs.real;
@@ -3432,9 +3623,13 @@ function initApp() {
       if (cat !== "savings" && cs.bud > 0) {
         if (pct > 100) barColor = "var(--red)";
         else if (pct >= 85) barColor = "var(--amber)";
+      } else if (cat !== "savings" && cs.bud === 0 && cs.real > 0) {
+        barColor = "var(--red)";
       }
       let statusTxt = "";
-      if (cat === "savings") {
+      if (!hasCatEntries) {
+        statusTxt = `<span class="cat-empty-hint">${esc(tr("donutNoEntries"))}</span>`;
+      } else if (cat === "savings") {
         statusTxt = cs.withdrawals > 0
           ? `${isEn ? "Net saved: " : "Ahorro neto: "}${fmtMoney(cs.real, p)} (${isEn ? "In: " : "Aportes: "}${fmtMoney(cs.deposits, p)} · ${isEn ? "Out: " : "Retiros: "}-${fmtMoney(cs.withdrawals, p)})`
           : (isEn ? "Saved: " : "Ahorrado: ") + fmtMoney(cs.real, p);
@@ -3449,46 +3644,117 @@ function initApp() {
       card.innerHTML =
         `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">` +
           `<span style="font-size:13px; font-weight:800;">${esc(tr("cat_" + cat))}</span>` +
-          `<span style="font-size:12px; font-weight:800;">${fmtMoney(cs.real, p)} / ${fmtMoney(cs.bud, p)} (${pct}%)</span>` +
+          `<span style="font-size:12px; font-weight:800;">${fmtMoney(cs.real, p)} / ${fmtMoney(cs.bud, p)}${hasCatEntries ? ` (${pct}%)` : ""}</span>` +
         `</div>` +
         `<div class="prog-track">` +
           `<div class="prog-fill" style="width:${barWidth}%; background:${barColor};"></div>` +
         `</div>` +
-        `<div style="display:flex; justify-content:space-between; font-size:11px; font-weight:700; color:${diff < 0 && cat !== "savings" ? "var(--red)" : "var(--text-muted)"};">` +
+        `<div style="display:flex; justify-content:space-between; gap:8px; font-size:11px; font-weight:700; color:${hasCatEntries && diff < 0 && cat !== "savings" ? "var(--red)" : "var(--text-muted)"};">` +
           `<span>${statusTxt}</span>` +
           `<span>${tot.realSpent > 0 ? Math.round((cs.real / tot.realSpent) * 100) : 0}${isEn ? "% of total spent" : "% del gasto total"}</span>` +
         `</div>`;
       barsWrap.appendChild(card);
     });
 
+    // Dual Donut Chart: Outer ring = Projected / Budgeted (muted tones), Inner ring = Actual scaled to same reference total (saturated)
+    const scaleKeyEl = document.getElementById("resultsDonutScaleKey");
+    if (scaleKeyEl) {
+      scaleKeyEl.innerHTML =
+        `<span class="donut-scale-item"><span class="donut-scale-swatch is-inner"></span><span>${esc(tr("donutInnerLbl"))}</span></span>` +
+        `<span class="donut-scale-item"><span class="donut-scale-swatch is-outer"></span><span>${esc(tr("donutOuterLbl"))}</span></span>`;
+    }
+
     const svg = document.getElementById("resultsDonutSvg");
     const legend = document.getElementById("resultsDonutLegend");
-    const chart = computeResultsChartSummary(tot);
-    document.getElementById("donutCenterVal").textContent = fmtMoney(tot.realSpent, p);
-    const radius = 66;
-    const circ = 2 * Math.PI * radius;
-    const totalForRing = chart.totalForRing;
-    let svgHtml = `<circle cx="88" cy="88" r="${radius}" fill="none" stroke="var(--border)" stroke-width="18"/>`;
+    const emptyHintEl = document.getElementById("resultsDonutEmptyHint");
+    const centerValEl = document.getElementById("donutCenterVal");
+    const centerSubEl = document.getElementById("donutCenterSub");
 
-    if (totalForRing > 0) {
-      let accumOffset = 0;
-      chart.segments.forEach((seg) => {
-        if (seg.value <= 0) return;
-        const segLen = (seg.value / totalForRing) * circ;
+    if (centerValEl) centerValEl.textContent = fmtMoney(tot.realSpent, p);
+    if (centerSubEl) {
+      if (chart.hasAnyEntries && chart.budgeted > 0) {
+        centerSubEl.classList.remove("hidden");
+        centerSubEl.classList.toggle("is-over", chart.isTotalOverBudget);
+        centerSubEl.textContent = `${chart.innerTotalScaledPct}% ${isEn ? "of plan" : "del plan"}`;
+      } else {
+        centerSubEl.classList.add("hidden");
+        centerSubEl.classList.remove("is-over");
+        centerSubEl.textContent = "";
+      }
+    }
+    if (emptyHintEl) {
+      emptyHintEl.textContent = tr("donutNoEntries");
+      emptyHintEl.classList.toggle("hidden", chart.hasAnyEntries);
+    }
+
+    const cx = 100;
+    const cy = 100;
+    const outerR = 82;
+    const outerW = 11;
+    const outerCirc = 2 * Math.PI * outerR;
+    const innerR = 62;
+    const innerW = 14;
+    const innerCirc = 2 * Math.PI * innerR;
+    const refTotal = chart.referenceTotal;
+
+    // Base tracks for both concentric rings
+    let svgHtml =
+      `<circle cx="${cx}" cy="${cy}" r="${outerR}" fill="none" stroke="var(--border)" stroke-opacity="0.48" stroke-width="${outerW}" />` +
+      `<circle cx="${cx}" cy="${cy}" r="${innerR}" fill="none" stroke="var(--border)" stroke-opacity="0.6" stroke-width="${innerW}" />`;
+
+    if (refTotal > 0) {
+      // 1. Outer Ring: Projected / Budgeted allocations (light/muted tones)
+      let outerOffset = 0;
+      let outerOverMarks = "";
+      chart.dualSegments.forEach((seg) => {
+        if (seg.projected <= 0) return;
+        const segLen = (seg.projected / refTotal) * outerCirc;
         svgHtml +=
-          `<circle cx="88" cy="88" r="${radius}" fill="none" stroke="${CAT_COLORS[seg.key]}" stroke-width="18" ` +
-          `stroke-dasharray="${segLen.toFixed(2)} ${circ.toFixed(2)}" ` +
-          `stroke-dashoffset="${(-accumOffset).toFixed(2)}" ` +
-          `transform="rotate(-90 88 88)" />`;
-        accumOffset += segLen;
+          `<circle cx="${cx}" cy="${cy}" r="${outerR}" fill="none" stroke="${CAT_COLORS[seg.key]}" stroke-opacity="0.34" stroke-width="${outerW}" ` +
+          `stroke-dasharray="${segLen.toFixed(2)} ${outerCirc.toFixed(2)}" ` +
+          `stroke-dashoffset="${(-outerOffset).toFixed(2)}" ` +
+          `transform="rotate(-90 ${cx} ${cy})" />`;
+        if (seg.isOverBudget) {
+          outerOverMarks +=
+            `<circle cx="${cx}" cy="${cy}" r="${outerR + outerW / 2 + 2}" fill="none" stroke="var(--red)" stroke-width="2" ` +
+            `stroke-dasharray="${((seg.projected / refTotal) * 2 * Math.PI * (outerR + outerW / 2 + 2)).toFixed(2)} ${(2 * Math.PI * (outerR + outerW / 2 + 2)).toFixed(2)}" ` +
+            `stroke-dashoffset="${(-(outerOffset / outerCirc) * 2 * Math.PI * (outerR + outerW / 2 + 2)).toFixed(2)}" ` +
+            `transform="rotate(-90 ${cx} ${cy})" />`;
+        }
+        outerOffset += segLen;
       });
-      if (chart.remaining > 0) {
-        const remLen = (chart.remaining / totalForRing) * circ;
+      if (outerOverMarks) svgHtml += outerOverMarks;
+
+      // 2. Inner Ring: Actual spend per category scaled directly against the same referenceTotal
+      let innerAccumRatio = 0;
+      let innerOverBorders = "";
+      chart.dualSegments.forEach((seg) => {
+        if (seg.actual <= 0 || innerAccumRatio >= 1) return;
+        const rawRatio = seg.actual / refTotal;
+        const drawRatio = Math.min(rawRatio, Math.max(0, 1 - innerAccumRatio));
+        const segLen = drawRatio * innerCirc;
+        const dashOffset = -(innerAccumRatio * innerCirc);
         svgHtml +=
-          `<circle cx="88" cy="88" r="${radius}" fill="none" stroke="var(--donut-remaining, #94a3b8)" stroke-opacity="0.62" stroke-width="18" ` +
-          `stroke-dasharray="${remLen.toFixed(2)} ${circ.toFixed(2)}" ` +
-          `stroke-dashoffset="${(-accumOffset).toFixed(2)}" ` +
-          `transform="rotate(-90 88 88)" />`;
+          `<circle cx="${cx}" cy="${cy}" r="${innerR}" fill="none" stroke="${CAT_COLORS[seg.key]}" stroke-width="${innerW}" ` +
+          `stroke-dasharray="${segLen.toFixed(2)} ${innerCirc.toFixed(2)}" ` +
+          `stroke-dashoffset="${dashOffset.toFixed(2)}" ` +
+          `transform="rotate(-90 ${cx} ${cy})" />`;
+        if (seg.isOverBudget) {
+          // Flag over-budget category segment explicitly with a crisp red edge indicator
+          innerOverBorders +=
+            `<circle cx="${cx}" cy="${cy}" r="${innerR + innerW / 2 + 1.5}" fill="none" stroke="var(--red)" stroke-width="2.2" ` +
+            `stroke-dasharray="${(drawRatio * 2 * Math.PI * (innerR + innerW / 2 + 1.5)).toFixed(2)} ${(2 * Math.PI * (innerR + innerW / 2 + 1.5)).toFixed(2)}" ` +
+            `stroke-dashoffset="${(-(innerAccumRatio * 2 * Math.PI * (innerR + innerW / 2 + 1.5))).toFixed(2)}" ` +
+            `transform="rotate(-90 ${cx} ${cy})" />`;
+        }
+        innerAccumRatio += rawRatio;
+      });
+      if (innerOverBorders) svgHtml += innerOverBorders;
+
+      // Outer dashed alert halo if total actual spend exceeds total budgeted plan
+      if (chart.isTotalOverBudget) {
+        svgHtml +=
+          `<circle cx="${cx}" cy="${cy}" r="${outerR + outerW / 2 + 4.5}" fill="none" stroke="var(--red)" stroke-width="1.8" stroke-dasharray="5 4" stroke-opacity="0.9" />`;
       }
     }
     svg.innerHTML = svgHtml;
@@ -3499,40 +3765,149 @@ function initApp() {
       debt: isEn ? "Debt" : "Deudas",
       savings: isEn ? "Savings" : "Ahorros"
     };
-    const catLegendHtml = chart.segments.map((seg) => (
-      `<div class="legend-item">` +
-        `<div style="display:flex; align-items:center; gap:6px; min-width:0;">` +
-          `<span class="legend-dot" style="background:${CAT_COLORS[seg.key]};"></span>` +
-          `<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${shortNames[seg.key]}</span>` +
-        `</div>` +
-        `<span style="color:var(--text-muted);">${seg.pct}%</span>` +
-      `</div>`
-    )).join("");
+    const catLegendHtml = chart.dualSegments.map((seg) => {
+      const cls = `legend-item${seg.isOverBudget ? " is-over" : ""}${!seg.hasEntries ? " is-empty" : ""}`;
+      const rightHtml = !seg.hasEntries
+        ? `<span class="legend-empty-lbl">${esc(tr("donutNoEntries"))}</span>`
+        : seg.isOverBudget
+          ? `<span class="legend-meta"><span style="color:var(--red);">${seg.actualPctOfRef}%</span><span class="legend-over-tag">+${fmtMoney(seg.overBy, p)}</span></span>`
+          : `<span class="legend-meta" style="color:var(--text-muted);">${seg.actualPctOfRef}% / ${seg.outerPct}%</span>`;
+      return (
+        `<div class="${cls}">` +
+          `<div style="display:flex; align-items:center; gap:6px; min-width:0;">` +
+            `<span class="legend-dots-pair" aria-hidden="true">` +
+              `<span class="legend-dot" style="background:${CAT_COLORS[seg.key]};"></span>` +
+              `<span class="legend-dot legend-dot-outer" style="background:${CAT_COLORS[seg.key]};"></span>` +
+            `</span>` +
+            `<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${shortNames[seg.key]}</span>` +
+          `</div>` +
+          rightHtml +
+        `</div>`
+      );
+    }).join("");
+    const remVsPlanLegend = Number(tot.remainingVsPlan) || 0;
+    const isRemOver = remVsPlanLegend < -0.004;
+    const remPctLabel = chart.referenceTotal > 0 ? Math.round((chart.remaining / chart.referenceTotal) * 100) : 0;
+    const remValueHtml = isRemOver
+      ? `<span style="color:var(--red); white-space:nowrap;">-${fmtMoney(Math.abs(remVsPlanLegend), p)} · ${tot.variancePct > 0 ? `+${tot.variancePct}%` : (isEn ? "Over" : "Excedido")}</span>`
+      : `<span style="color:var(--text-muted); white-space:nowrap;">${fmtMoney(chart.remaining, p)} · ${remPctLabel}%</span>`;
     const remLegendHtml =
-      `<div class="legend-item legend-item-remaining">` +
+      `<div class="legend-item legend-item-remaining${isRemOver ? " is-over" : ""}">` +
         `<div style="display:flex; align-items:center; gap:6px; min-width:0;">` +
-          `<span class="legend-dot legend-dot-remaining"></span>` +
-          `<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${isEn ? "Remaining" : "Restante"}</span>` +
+          `<span class="legend-dot legend-dot-remaining"${isRemOver ? ` style="background:var(--red);"` : ""}></span>` +
+          `<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${isEn ? "Remaining vs. Plan" : "Restante vs. Plan"}</span>` +
         `</div>` +
-        `<span style="color:var(--text-muted); white-space:nowrap;">${fmtMoney(chart.remaining, p)} · ${chart.remainingPct}%</span>` +
+        remValueHtml +
       `</div>`;
-    legend.innerHTML = catLegendHtml + remLegendHtml;
+    const legendColHdrHtml =
+      `<div class="legend-col-hdr">` +
+        `<span>${isEn ? "Category" : "Categoría"}</span>` +
+        `<span>${esc(tr("donutLegendColHdr"))}</span>` +
+      `</div>`;
+    legend.innerHTML = legendColHdrHtml + catLegendHtml + remLegendHtml;
 
-    const savActual = tot.catSummary.savings.real;
-    const savRate = tot.totalRealFunds > 0 ? Math.round((savActual / tot.totalRealFunds) * 100) : 0;
-    const diffBudVsReal = tot.budgeted - tot.realSpent;
-    const remColor = chart.remaining > 0 ? "var(--green)" : "var(--text-muted)";
-    const savSubHtml = tot.savingsWithdrawals > 0
-      ? `<div class="final-metric-sub">${isEn ? "Net · Withdrawals: -" : "Neto · Retiros: -"}${fmtMoney(tot.savingsWithdrawals, p)}</div>`
-      : "";
+    // 4-Row Summary Grid (no duplicate numbers):
+    // Row 1: Projected Funds | Actual Funds (with delta directly underneath)
+    // Row 2: Budgeted        | Actual Spend
+    // Row 3: Remaining vs Plan | Free Balance
+    // Row 4: Savings Rate    | Variance / Status
+    const fundsDelta = Number(tot.actualFundsDelta) || 0;
+    const fundsDeltaCls = Math.abs(fundsDelta) < 0.005 ? "is-neutral" : (fundsDelta > 0 ? "is-pos" : "is-neg");
+    const fundsDeltaStr = Math.abs(fundsDelta) < 0.005
+      ? `${fmtMoney(0, p)} ${tr("sumVsProj")}`
+      : `${fundsDelta > 0 ? "+" : "-"}${fmtMoney(Math.abs(fundsDelta), p)} ${tr("sumVsProj")}`;
+    const actFundsSub = tot.extraReceivedTotal > 0
+      ? (isEn
+          ? `Deposit ${fmtMoney(tot.realFundsBase, p)} + extras ${fmtMoney(tot.extraReceivedTotal, p)}`
+          : `Depósito ${fmtMoney(tot.realFundsBase, p)} + extras ${fmtMoney(tot.extraReceivedTotal, p)}`)
+      : tr("kpiRealSubDefault");
+
+    const remVsPlan = Number(tot.remainingVsPlan) || 0;
+    const remColor = remVsPlan >= 0 ? "var(--green)" : "var(--red)";
     const freeColor = tot.freeBalance >= 0 ? "var(--green)" : "var(--red)";
+    const savActual = tot.catSummary.savings.real;
+    const savRateStr = formatSavingsRatePct(tot.savingsRate);
+    const savSubHtml = tot.totalRealFunds <= 0
+      ? `<div class="final-metric-sub">${esc(tr("sumSavRateEmpty"))}</div>`
+      : tot.savingsWithdrawals > 0
+        ? `<div class="final-metric-sub">${fmtMoney(savActual, p)} ${isEn ? "net" : "neto"} · ${isEn ? "Out:" : "Retiros:"} -${fmtMoney(tot.savingsWithdrawals, p)}</div>`
+        : `<div class="final-metric-sub">${fmtMoney(savActual, p)} ${isEn ? "of actual funds" : "de fondos reales"}</div>`;
+
+    const statusKey = tot.varianceStatus || "no_plan";
+    const statusLabelMap = {
+      under: tr("statusUnderPlan"),
+      on_plan: tr("statusOnPlan"),
+      over: tr("statusOverPlan"),
+      no_plan: tr("statusNoPlan")
+    };
+    const statusLabel = statusLabelMap[statusKey] || tr("statusNoPlan");
+    const statusSubTxt = statusKey === "no_plan"
+      ? tr("donutNoEntries")
+      : tot.budgeted <= 0
+        ? (isEn ? "Spend recorded with $0 plan" : "Gasto sin presupuesto asignado")
+        : tot.variancePct > 0
+          ? (isEn ? `+${tot.variancePct}% above planned budget` : `+${tot.variancePct}% sobre el presupuesto`)
+          : tot.variancePct < 0
+            ? (isEn ? `${Math.abs(tot.variancePct)}% below planned budget` : `${Math.abs(tot.variancePct)}% por debajo del plan`)
+            : (isEn ? "100% matched to plan" : "100% alineado al plan");
+
     document.getElementById("finalMetricsStrip").innerHTML =
-      `<div class="final-metric-box"><div class="kpi-lbl">${isEn ? "Total Budgeted" : "Total Presupuestado"}</div><div style="font-size:15px; font-weight:900; margin-top:2px;">${fmtMoney(tot.budgeted, p)}</div></div>` +
-      `<div class="final-metric-box"><div class="kpi-lbl">${isEn ? "Total Actual" : "Total Gastado"}</div><div style="font-size:15px; font-weight:900; color:var(--accent-ink); margin-top:2px;">${fmtMoney(tot.realSpent, p)}</div></div>` +
-      `<div class="final-metric-box"><div class="kpi-lbl">${isEn ? "Remaining" : "Restante"}</div><div style="font-size:15px; font-weight:900; color:${remColor}; margin-top:2px;">${fmtMoney(chart.remaining, p)}</div></div>` +
-      `<div class="final-metric-box"><div class="kpi-lbl">${isEn ? "Budget Variance" : "Variación vs Plan"}</div><div style="font-size:15px; font-weight:900; color:${diffBudVsReal >= 0 ? "var(--green)" : "var(--red)"}; margin-top:2px;">${diffBudVsReal >= 0 ? "+" : ""}${fmtMoney(diffBudVsReal, p)}</div></div>` +
-      `<div class="final-metric-box"><div class="kpi-lbl">${isEn ? "Savings Rate" : "Tasa de Ahorro"}</div><div style="font-size:15px; font-weight:900; color:var(--green); margin-top:2px;">${savRate}% (${fmtMoney(savActual, p)})</div>${savSubHtml}</div>` +
-      `<div class="final-metric-box"><div class="kpi-lbl">${isEn ? "Free Balance" : "Balance Libre"}</div><div style="font-size:15px; font-weight:900; color:${freeColor}; margin-top:2px;">${fmtMoney(tot.freeBalance, p)}</div><div class="final-metric-sub">${isEn ? "vs. Actual Funds" : "vs. Fondos Reales"}</div></div>`;
+      // Row 1
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumProjFunds"))}</div>` +
+        `<div class="final-metric-val">${fmtMoney(tot.proj, p)}</div>` +
+        `<div class="final-metric-sub">${esc(tr("sumProjSub"))}</div>` +
+      `</div>` +
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumActFunds"))}</div>` +
+        `<div class="final-metric-val" style="color:var(--green);">${fmtMoney(tot.totalRealFunds, p)}</div>` +
+        `<div class="final-metric-delta ${fundsDeltaCls}">${fundsDeltaStr}</div>` +
+        `<div class="final-metric-sub">${esc(actFundsSub)}</div>` +
+      `</div>` +
+      // Row 2
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumBudgeted"))}</div>` +
+        `<div class="final-metric-val">${fmtMoney(tot.budgeted, p)}</div>` +
+        `<div class="final-metric-sub">${esc(tr("sumBudgetedSub"))}</div>` +
+      `</div>` +
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumActSpend"))}</div>` +
+        `<div class="final-metric-val" style="color:var(--accent-ink);">${fmtMoney(tot.realSpent, p)}</div>` +
+        `<div class="final-metric-sub">${esc(tr("sumActSpendSub"))}</div>` +
+      `</div>` +
+      // Row 3
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumRemPlan"))}</div>` +
+        `<div class="final-metric-val" style="color:${remColor};">${remVsPlan < 0 ? "-" : ""}${fmtMoney(Math.abs(remVsPlan), p)}</div>` +
+        `<div class="final-metric-sub">${esc(tr("sumRemPlanSub"))}</div>` +
+      `</div>` +
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumFreeBal"))}</div>` +
+        `<div class="final-metric-val" style="color:${freeColor};">${tot.freeBalance < 0 ? "-" : ""}${fmtMoney(Math.abs(tot.freeBalance), p)}</div>` +
+        `<div class="final-metric-sub">${esc(tr("sumFreeBalSub"))}</div>` +
+      `</div>` +
+      // Row 4
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumSavRate"))}</div>` +
+        `<div class="final-metric-val" style="color:var(--green);">${savRateStr}</div>` +
+        savSubHtml +
+      `</div>` +
+      `<div class="final-metric-box">` +
+        `<div class="kpi-lbl">${esc(tr("sumVarStatus"))}</div>` +
+        `<div><span class="status-badge is-${statusKey}">${esc(statusLabel)}</span></div>` +
+        `<div class="final-metric-sub">${esc(statusSubTxt)}</div>` +
+      `</div>`;
+
+    const notesListEl = document.getElementById("insightsNotesList");
+    if (notesListEl) {
+      const notes = buildInsightsNotes(tot, chart, state.lang, (v) => fmtMoney(v, p));
+      notesListEl.innerHTML = notes.map((n) =>
+        `<div class="insights-note-item is-${esc(n.tone || "neutral")}">` +
+          `<div class="insights-note-label">${esc(n.label)}</div>` +
+          `<div class="insights-note-text">${esc(n.text)}</div>` +
+        `</div>`
+      ).join("");
+    }
   }
 
   function updateVeRateDisplay(p, tot) {
@@ -3631,16 +4006,8 @@ function initApp() {
       }
     });
 
-    const projValEl = document.getElementById("projFundsVal");
-    if (projValEl) projValEl.textContent = fmtMoney(tot.proj, p);
-    const realValEl = document.getElementById("realFundsVal");
-    if (realValEl) realValEl.textContent = fmtMoney(tot.realFundsBase, p);
-    const realSubEl = document.getElementById("kpiRealSub");
-    if (realSubEl) {
-      realSubEl.textContent = tot.extraReceivedTotal > 0
-        ? ((isEn ? "Total w/ bank extras: " : "Total con extras en banco: ") + fmtMoney(tot.totalRealFunds, p))
-        : tr("kpiRealSubDefault");
-    }
+    syncTopFundsKpis(p, tot);
+    syncStickyPeriodBar(p, tot);
 
     updateVeRateDisplay(p, tot);
     renderSplit(p);
@@ -3654,9 +4021,11 @@ function initApp() {
     if (!hasPeriods) {
       setPeriodPickerOpen(false);
       syncBudgetFabVisibility();
+      syncFloatingMenuVisibility();
       return;
     }
 
+    syncBudgetSubTabsUi();
     syncPeriodsOrder();
     syncCrossPeriodDebtsAndSavings(state.periods);
     const isEn = state.lang === "en";
@@ -3664,6 +4033,7 @@ function initApp() {
     const tot = calcTotals(p, state.defaultCountry);
 
     syncPeriodPickerDisplay(p);
+    syncStickyPeriodBar(p, tot);
     const menuEl = document.getElementById("periodSelectMenu");
     if (menuEl) {
       const untitled = isEn ? "Untitled Budget" : "Presupuesto Sin Título";
@@ -3700,6 +4070,13 @@ function initApp() {
         : (fn) => setTimeout(fn, 16);
       raf(() => { periodCardEl.classList.add("anim-cut-enter"); });
     }
+    if (prevAnimatedPeriodId && prevAnimatedPeriodId !== p.id && normalizeBudgetSubTab(state.budgetSubTab) === "insights") {
+      const raf = typeof window !== "undefined" && window.requestAnimationFrame
+        ? window.requestAnimationFrame.bind(window)
+        : (fn) => setTimeout(fn, 16);
+      raf(() => { triggerInsightsChartAnim(); });
+    }
+    prevAnimatedPeriodId = p.id;
 
     const mainClosed = !!state.payrollClosed;
     const payrollEl = document.getElementById("payrollBody");
@@ -3744,16 +4121,7 @@ function initApp() {
     renderEarners(p);
     renderExtras(p);
 
-    const projValEl = document.getElementById("projFundsVal");
-    if (projValEl) projValEl.textContent = fmtMoney(tot.proj, p);
-    const realValEl = document.getElementById("realFundsVal");
-    if (realValEl) realValEl.textContent = fmtMoney(tot.realFundsBase, p);
-    const realSubEl = document.getElementById("kpiRealSub");
-    if (realSubEl) {
-      realSubEl.textContent = tot.extraReceivedTotal > 0
-        ? ((isEn ? "Total w/ bank extras: " : "Total con extras en banco: ") + fmtMoney(tot.totalRealFunds, p))
-        : tr("kpiRealSubDefault");
-    }
+    syncTopFundsKpis(p, tot);
 
     renderSplit(p);
     renderBlocks(p);
@@ -4485,6 +4853,7 @@ function initApp() {
     const rev = tourStepRevert;
     tourStepRevert = null;
 
+    if (rev.budgetSubTab !== undefined) state.budgetSubTab = rev.budgetSubTab;
     if (rev.catTab !== undefined) state.catTab = rev.catTab;
     if (rev.payrollClosed !== undefined) state.payrollClosed = rev.payrollClosed;
     if (rev.calcExtraClosed !== undefined) state.calcExtraClosed = rev.calcExtraClosed;
@@ -4522,6 +4891,13 @@ function initApp() {
 
     const p = activePeriod();
     const prep = stepCfg && stepCfg.prepare;
+    if (stepCfg && stepCfg.view === "budget") {
+      const targetSubTab = resolveTourBudgetSubTab(prep);
+      if (normalizeBudgetSubTab(state.budgetSubTab) !== targetSubTab) {
+        revert.budgetSubTab = state.budgetSubTab;
+        state.budgetSubTab = targetSubTab;
+      }
+    }
 
     if (prep === "sidebar") {
       const sb = document.getElementById("appSidebar");
@@ -4840,6 +5216,9 @@ function initApp() {
     if (!p) return;
     const validCat = ["fixed", "variable", "debt", "savings"].includes(catAdd) ? catAdd : "variable";
     if (!p.items) p.items = [];
+    if (focusAndScroll && normalizeBudgetSubTab(state.budgetSubTab) !== "expenses") {
+      state.budgetSubTab = "expenses";
+    }
     if (focusAndScroll && state.catTab !== "all" && state.catTab !== validCat) {
       state.catTab = "all";
     }
@@ -5359,6 +5738,8 @@ function initApp() {
       p.splitMode = btn.getAttribute("data-mode");
       renderBudget();
       save(false);
+    } else if (act === "set-budget-subtab") {
+      switchBudgetSubTab(btn.getAttribute("data-subtab"));
     } else if (act === "set-cattab") {
       state.catTab = btn.getAttribute("data-tab");
       renderBudget();
@@ -5847,6 +6228,7 @@ function initApp() {
     if (t.id === "periodTitleInp") {
       p.title = t.value;
       syncPeriodPickerDisplay(p);
+      syncStickyPeriodBar(p, calcTotals(p, state.defaultCountry));
       save(false);
       return;
     }
@@ -6389,10 +6771,93 @@ function initApp() {
   document.addEventListener("touchend", () => { edgeSwipeState = null; }, { passive: true });
   document.addEventListener("touchcancel", () => { edgeSwipeState = null; }, { passive: true });
 
+  function switchBudgetSubTab(rawTab) {
+    const nextTab = normalizeBudgetSubTab(rawTab);
+    if (state.budgetSubTab !== nextTab) {
+      state.budgetSubTab = nextTab;
+      syncBudgetSubTabsUi(true);
+      save(false);
+    }
+    setupBudgetFabObserver();
+    syncFloatingMenuVisibility();
+    const tabBar = document.getElementById("budgetSubTabBar");
+    if (tabBar && tabBar.getBoundingClientRect().top < 0) {
+      tabBar.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "start" });
+    }
+  }
+
+  function isTabSwipeIgnoredTarget(el) {
+    if (!el || typeof el.closest !== "function") return false;
+    if (el.closest('input, select, textarea, button, a, label, [role="slider"], [role="listbox"], .cat-chips-row, .period-picker-menu, [contenteditable="true"]')) {
+      return true;
+    }
+    let node = el;
+    while (node && node.id !== "budgetDataWrap" && node !== document.body) {
+      if (node.scrollWidth > node.clientWidth + 2) {
+        const ox = window.getComputedStyle(node).overflowX;
+        if (ox === "auto" || ox === "scroll") return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  const budgetSwipeWrap = document.getElementById("budgetDataWrap");
+  if (budgetSwipeWrap) {
+    budgetSwipeWrap.addEventListener("touchstart", (ev) => {
+      if (!ev.touches || ev.touches.length !== 1) {
+        tabSwipeState = null;
+        return;
+      }
+      if (
+        state.view !== "budget" ||
+        !state.onboardingCompleted ||
+        isAnyModalOpen() ||
+        isSidebarCurrentlyOpen() ||
+        !state.periods || state.periods.length === 0
+      ) {
+        tabSwipeState = null;
+        return;
+      }
+      const t = ev.touches[0];
+      if (t.clientX <= 24 || isTabSwipeIgnoredTarget(ev.target)) {
+        tabSwipeState = null;
+        return;
+      }
+      tabSwipeState = { startX: t.clientX, startY: t.clientY };
+    }, { passive: true });
+
+    budgetSwipeWrap.addEventListener("touchend", (ev) => {
+      if (!tabSwipeState) return;
+      const start = tabSwipeState;
+      tabSwipeState = null;
+      if (!ev.changedTouches || ev.changedTouches.length !== 1) return;
+      if (state.view !== "budget" || isAnyModalOpen() || isSidebarCurrentlyOpen()) return;
+      const t = ev.changedTouches[0];
+      const currentIdx = Math.max(0, BUDGET_SUB_TABS.indexOf(normalizeBudgetSubTab(state.budgetSubTab)));
+      const nextIdx = evaluateBudgetTabSwipe({
+        startX: start.startX,
+        startY: start.startY,
+        endX: t.clientX,
+        endY: t.clientY,
+        currentIndex: currentIdx,
+        tabCount: BUDGET_SUB_TABS.length,
+        minDistance: 60,
+        axisRatio: 1.4
+      });
+      if (nextIdx !== null) {
+        switchBudgetSubTab(BUDGET_SUB_TABS[nextIdx]);
+      }
+    }, { passive: true });
+
+    budgetSwipeWrap.addEventListener("touchcancel", () => { tabSwipeState = null; }, { passive: true });
+  }
+
   window.addEventListener("resize", () => {
     applySidebarAction("sync");
     syncBudgetFabVisibility();
     syncFloatingMenuVisibility();
+    syncBudgetSubTabIndicator();
     const mod = document.getElementById("importPreviewModal");
     if (mod && mod.classList.contains("open")) {
       syncImportMobileNotice();

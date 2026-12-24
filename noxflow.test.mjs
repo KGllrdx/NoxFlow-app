@@ -17,7 +17,12 @@ import {
   evaluateFabVisibility,
   evaluateFloatingMenuVisibility,
   evaluateLeftEdgeSwipe,
+  evaluateBudgetTabSwipe,
   computeResultsChartSummary,
+  BUDGET_SUB_TABS,
+  normalizeBudgetSubTab,
+  resolveTourBudgetSubTab,
+  buildInsightsNotes,
   evaluatePwaInstallState,
   evaluateConnectivityState,
   TOUR_STEPS,
@@ -1430,7 +1435,10 @@ test("PWA manifest.json and sw.js include required metadata, icon resolutions, a
 
   const swCode = fs.readFileSync("./public/sw.js", "utf8");
   assert.ok(swCode.includes("CACHE_VERSION"));
-  assert.ok(swCode.includes("noxbudget-v13-pwa-1"));
+  assert.ok(swCode.includes("noxbudget-v13-pwa-3"));
+  const iconSvg = fs.readFileSync("./public/icon.svg", "utf8");
+  assert.ok(iconSvg.includes(">NB<"));
+  assert.equal(iconSvg.includes(">NF<"), false);
   assert.ok(swCode.includes("styles.css"));
   assert.ok(swCode.includes("config.js"));
   assert.ok(swCode.includes("tax-engine.js"));
@@ -1744,3 +1752,127 @@ test("tax-engine, backup import/export, metadata, local save copy, and public cl
   assert.equal(I18N.es.saved, "Guardado local");
   assert.equal(I18N.en.saved, "Saved locally");
 });
+
+test("Dual donut summary, funds delta, savings rate, variance status, and explicit carryover policy behave accurately", () => {
+  // Carryover is excluded unless explicitly opted in
+  const per = createBlankPeriod("p_dual", "2026-12-20", "Corte Dual", "US", "USD");
+  per.syncPayroll = false;
+  per.projectedFunds = 2000;
+  per.realFunds = 1600;
+  per.carryoverBalance = 350;
+  per.extraIncomes = [
+    { id: "ex_r", label: "Bono recibido", amount: "200", received: true },
+    { id: "ex_p", label: "Reembolso pendiente", amount: "100", received: false }
+  ];
+  per.items = [
+    { id: "f1", cat: "fixed", name: "Renta", budgeted: "1000", real: "1000", purchases: [] },
+    { id: "v1", cat: "variable", name: "Súper", budgeted: "300", real: "420", purchases: [] },
+    { id: "d1", cat: "debt", name: "Tarjeta", budgeted: "0", real: "0", purchases: [] },
+    { id: "s1", cat: "savings", name: "Emergencia", budgeted: "400", real: "360", savingsKind: "deposit", purchases: [] }
+  ];
+
+  const totDefault = calcTotals(per, "US");
+  assert.equal(totDefault.totalRealFunds, 1800); // 1600 + 200 received (carryover NOT mixed silently)
+  assert.equal(totDefault.carryoverBalance, 350);
+  assert.equal(totDefault.carryoverIncluded, false);
+  assert.equal(totDefault.actualFundsDelta, -200); // 1800 - 2000
+  assert.equal(totDefault.budgeted, 1700);
+  assert.equal(totDefault.realSpent, 1780);
+  assert.equal(totDefault.remainingVsPlan, -80); // 1700 - 1780
+  assert.equal(totDefault.freeBalance, 20); // 1800 - 1780
+  assert.equal(totDefault.savingsRate, 20); // 360 / 1800 * 100
+  assert.equal(totDefault.varianceStatus, "over");
+  assert.equal(totDefault.variancePct, 5);
+
+  const totWithCarry = calcTotals(per, "US", { includeCarryover: true });
+  assert.equal(totWithCarry.totalRealFunds, 2150);
+  assert.equal(totWithCarry.carryoverIncluded, true);
+  assert.equal(totWithCarry.actualFundsDelta, 150);
+  assert.equal(totWithCarry.freeBalance, 370);
+
+  // Dual donut scales actual against the Projected/Budgeted referenceTotal (1700), flags overruns & empty categories
+  const chart = computeResultsChartSummary(totDefault);
+  assert.equal(chart.referenceTotal, 1700);
+  assert.equal(chart.isTotalOverBudget, true);
+  assert.deepEqual(chart.overBudgetCats, ["variable"]);
+  assert.equal(chart.hasAnyEntries, true);
+  const debtSeg = chart.dualSegments.find((s) => s.key === "debt");
+  assert.equal(debtSeg.hasEntries, false);
+  const varSeg = chart.dualSegments.find((s) => s.key === "variable");
+  assert.equal(varSeg.isOverBudget, true);
+  assert.equal(varSeg.overBy, 120);
+  assert.equal(varSeg.actualPctOfRef, Math.round((420 / 1700) * 100));
+
+  // Zero funds & zero budget safety (no division by zero or NaN)
+  const zeroTot = calcTotals({ earners: [], extraIncomes: [], items: [] }, "US");
+  assert.equal(zeroTot.savingsRate, 0);
+  assert.equal(zeroTot.actualFundsDelta, 0);
+  assert.equal(zeroTot.varianceStatus, "no_plan");
+  const zeroChart = computeResultsChartSummary(zeroTot);
+  assert.equal(zeroChart.hasAnyEntries, false);
+  assert.equal(zeroChart.dualSegments.every((s) => !s.hasEntries), true);
+});
+
+test("Budget sub-tabs, tour sub-tab mapping, and quick comparison notes work cleanly in EN/ES", () => {
+  assert.deepEqual(BUDGET_SUB_TABS, ["overview", "expenses", "insights"]);
+  assert.equal(normalizeBudgetSubTab("expenses"), "expenses");
+  assert.equal(normalizeBudgetSubTab("insights"), "insights");
+  assert.equal(normalizeBudgetSubTab("overview"), "overview");
+  assert.equal(normalizeBudgetSubTab("invalid"), "overview");
+  assert.equal(normalizeBudgetSubTab(null), "overview");
+
+  assert.equal(resolveTourBudgetSubTab("payroll"), "overview");
+  assert.equal(resolveTourBudgetSubTab("extra"), "overview");
+  assert.equal(resolveTourBudgetSubTab("category-header"), "expenses");
+  assert.equal(resolveTourBudgetSubTab("pin-panel"), "expenses");
+  assert.equal(resolveTourBudgetSubTab("savings-and-fab"), "expenses");
+  assert.equal(resolveTourBudgetSubTab("results"), "insights");
+
+  const per = {
+    projectedFunds: 2000,
+    realFunds: 1800,
+    syncPayroll: false,
+    earners: [],
+    extraIncomes: [],
+    items: [
+      { id: "f1", cat: "fixed", name: "Rent", budgeted: "1000", real: "1000", purchases: [] },
+      { id: "v1", cat: "variable", name: "Groceries", budgeted: "300", real: "420", purchases: [] },
+      { id: "s1", cat: "savings", name: "Savings", budgeted: "400", real: "360", savingsKind: "deposit", purchases: [] }
+    ]
+  };
+  const tot = calcTotals(per, "US");
+  const chart = computeResultsChartSummary(tot);
+
+  const enNotes = buildInsightsNotes(tot, chart, "en", (v) => `$${Number(v).toFixed(2)}`);
+  assert.ok(enNotes.some((n) => n.tone === "over" && n.text.includes("Variable") && n.text.includes("$120.00")));
+  assert.ok(enNotes.some((n) => n.tone === "warn" && n.text.includes("$200.00")));
+  assert.ok(enNotes.some((n) => n.label === "Savings Pace" && n.text.includes("20%")));
+
+  const esNotes = buildInsightsNotes(tot, chart, "es", (v) => `$${Number(v).toFixed(2)}`);
+  assert.ok(esNotes.some((n) => n.tone === "over" && n.text.includes("Variables")));
+  assert.ok(esNotes.some((n) => n.label === "Ritmo de Ahorro" && n.text.includes("20%")));
+
+  const emptyTot = calcTotals({ earners: [], extraIncomes: [], items: [] }, "US");
+  const emptyNotes = buildInsightsNotes(emptyTot, computeResultsChartSummary(emptyTot), "en");
+  assert.equal(emptyNotes.length, 1);
+  assert.equal(emptyNotes[0].tone, "neutral");
+});
+
+test("evaluateBudgetTabSwipe enforces deliberate horizontal threshold, axis ratio, and bounds", () => {
+  // Swipe left from Overview (0) -> Expenses (1)
+  assert.equal(evaluateBudgetTabSwipe({ startX: 250, startY: 200, endX: 160, endY: 210, currentIndex: 0 }), 1);
+  // Swipe left from Expenses (1) -> Insights (2)
+  assert.equal(evaluateBudgetTabSwipe({ startX: 250, startY: 200, endX: 140, endY: 195, currentIndex: 1 }), 2);
+  // Swipe right from Insights (2) -> Expenses (1)
+  assert.equal(evaluateBudgetTabSwipe({ startX: 120, startY: 200, endX: 220, endY: 205, currentIndex: 2 }), 1);
+  // Clamped boundaries
+  assert.equal(evaluateBudgetTabSwipe({ startX: 120, startY: 200, endX: 260, endY: 200, currentIndex: 0 }), null);
+  assert.equal(evaluateBudgetTabSwipe({ startX: 260, startY: 200, endX: 100, endY: 200, currentIndex: 2 }), null);
+  // Too short (<= 60px)
+  assert.equal(evaluateBudgetTabSwipe({ startX: 200, startY: 200, endX: 140, endY: 200, currentIndex: 1 }), null);
+  // Diagonal / mostly vertical rejected (|dx| <= |dy| * 1.4)
+  assert.equal(evaluateBudgetTabSwipe({ startX: 200, startY: 200, endX: 120, endY: 270, currentIndex: 1 }), null);
+  assert.equal(evaluateBudgetTabSwipe({ startX: 200, startY: 200, endX: 190, endY: 320, currentIndex: 1 }), null);
+});
+
+
