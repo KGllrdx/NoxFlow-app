@@ -1,0 +1,1167 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="light">
+<head>
+  <meta name="author" content="Keith Alejandro Gallardo Iturbe" />
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>NoxBudget</title>
+  <meta name="description" content="Finanzas personales, calculadora de nómina multi-país y presupuestos por fecha." />
+  <meta property="og:title" content="NoxBudget" />
+  <meta property="og:description" content="Finanzas personales, calculadora de nómina multi-país y presupuestos por fecha." />
+  <meta property="og:type" content="website" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="theme-color" content="#7851A9" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="NoxBudget" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js" defer></script>
+</head>
+<body>
+  <!-- Minimalist X-Style Splash Screen -->
+  <div id="splashScreen" class="splash" data-action="skip-splash">
+    <div class="splash-logo">NB</div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastBar" class="toast-bar hidden" role="status" aria-live="polite"></div>
+
+  <!-- Discrete Offline Status Pill -->
+  <div id="offlineStatusPill" class="offline-pill hidden" role="status" aria-live="polite">
+    <span class="offline-dot" aria-hidden="true"></span>
+    <span id="offlineStatusTxt">Sin conexión · Guardado local activo</span>
+  </div>
+
+  <!-- First-Use Onboarding Overlay -->
+  <div id="onboardingOverlay" class="onb-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="onbTitle">
+    <div class="onb-card">
+      <div class="onb-brand">
+        <div class="brand-badge" style="width:44px; height:44px; font-size:17px;">NB</div>
+        <div>
+          <div style="font-size:18px; font-weight:900; letter-spacing:-0.02em;">NoxBudget</div>
+          <div id="onbBrandSub" class="hint-txt">Finanzas & Nómina</div>
+        </div>
+      </div>
+
+      <div>
+        <h1 id="onbTitle" class="onb-title">Bienvenido a NoxBudget</h1>
+        <p id="onbSub" class="onb-sub">Antes de empezar, elige tu idioma, país fiscal y moneda predeterminada.</p>
+      </div>
+
+      <div class="field-grp">
+        <span id="onbLangLbl" class="field-lbl">Idioma preferido</span>
+        <div class="grid-2">
+          <button type="button" class="btn-secondary btn-seg-choice active" id="btnOnbLangEs" data-action="onb-set-lang" data-lang="es" aria-pressed="true">Español</button>
+          <button type="button" class="btn-secondary btn-seg-choice" id="btnOnbLangEn" data-action="onb-set-lang" data-lang="en" aria-pressed="false">English</button>
+        </div>
+      </div>
+
+      <div class="field-grp">
+        <label id="onbCountryLbl" class="field-lbl" for="onbCountrySel">País de reglas fiscales</label>
+        <select id="onbCountrySel" class="select"></select>
+      </div>
+
+      <div class="field-grp">
+        <label id="onbCurrencyLbl" class="field-lbl" for="onbCurrencySel">Moneda por defecto</label>
+        <select id="onbCurrencySel" class="select"></select>
+      </div>
+
+      <p id="onbHint" class="hint-txt">Podrás cambiar estas preferencias en cualquier momento desde Configuración.</p>
+
+      <button type="button" id="btnOnbStart" class="btn-primary onb-cta" data-action="complete-onboarding" disabled>Comenzar a usar NoxBudget</button>
+    </div>
+  </div>
+
+  <div id="appShell" class="app-shell">
+    <div id="sidebarBackdrop" class="backdrop" data-action="close-sidebar"></div>
+
+    <!-- Navigation Sidebar -->
+    <aside id="appSidebar" class="sidebar">
+      <div style="display:flex; flex-direction:column; gap:4px; overflow-y:auto;">
+        <div class="brand-row">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div class="brand-badge">NB</div>
+            <div>
+              <div style="font-size:16px; font-weight:900; letter-spacing:-0.02em;">NoxBudget</div>
+              <div id="sideSub" style="font-size:11px; color:var(--text-muted);">Finanzas & Nómina</div>
+            </div>
+          </div>
+          <button type="button" id="btnCloseSidebar" class="icon-btn" style="width:32px; height:32px;" data-action="close-sidebar" aria-label="Close sidebar">✕</button>
+        </div>
+
+        <div id="navSecMain" class="nav-label">Navegación</div>
+        <button type="button" class="nav-btn active" data-action="switch-view" data-view="home">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+          <span id="navHomeTxt">Inicio</span>
+        </button>
+        <button type="button" class="nav-btn" data-action="switch-view" data-view="budget">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="4" width="20" height="16" rx="3"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+          <span id="navBudgetTxt">Presupuesto</span>
+        </button>
+        <button type="button" class="nav-btn" data-action="switch-view" data-view="history">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <span id="navHistoryTxt">Registro por Fechas</span>
+        </button>
+        <button type="button" class="nav-btn" data-action="switch-view" data-view="annual">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          <span id="navAnnualTxt">Reporte Anual</span>
+        </button>
+
+        <div id="navSecTools" class="nav-label">Herramientas</div>
+        <button type="button" class="nav-btn" data-action="open-room">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span id="navRoomTxt">Sala Compartida</span>
+          <span id="sideRoomPill" class="badge-soft hidden" style="margin-left:auto; font-size:10px;"></span>
+        </button>
+        <button type="button" class="nav-btn" data-action="start-tour">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><polygon points="15.7 8.3 13.7 13.7 8.3 15.7 10.3 10.3 15.7 8.3"/></svg>
+          <span id="navTourTxt">Tour Interactivo</span>
+        </button>
+        <button type="button" class="nav-btn" data-action="open-install">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span id="navInstallTxt">Instalar App</span>
+        </button>
+      </div>
+
+      <div style="border-top:1px solid var(--border); padding-top:10px;">
+        <button type="button" class="nav-btn" data-action="open-settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span id="navSettingsTxt">Configuración / Settings</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-wrap">
+      <!-- Clean Top Header -->
+      <header id="mainTopbar" class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="btnToggleSidebar" class="icon-btn topbar-menu-btn" data-action="toggle-sidebar" aria-label="Menu">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <div style="min-width:0;">
+            <div class="topbar-title">NoxBudget</div>
+            <div id="topbarSub" class="topbar-sub">Tu dinero, nómina y presupuestos en un solo lugar</div>
+          </div>
+        </div>
+
+        <button type="button" id="cloudStatusBtn" class="cloud-btn saved" data-action="cloud-ping" title="Guardado local" aria-label="Guardado local">
+          <svg id="cloudIconSvg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
+            <polyline points="9 13 11.5 15.5 16 11"/>
+          </svg>
+        </button>
+      </header>
+
+      <!-- VIEW 1: HOME SNAPSHOT -->
+      <section id="viewHome" class="app-view">
+        <div id="homeEmptyCard" class="card hidden">
+          <div class="empty-slate" style="padding:32px 18px;">
+            <div class="empty-icon-circle">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="4" width="20" height="16" rx="3"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+            </div>
+            <div id="homeEmptyTitle" style="font-size:18px; font-weight:900;">Aún no tienes presupuestos</div>
+            <div id="homeEmptyDesc" class="topbar-sub" style="max-width:400px;">Crea tu primer presupuesto por fecha para calcular tus ingresos, registrar tus gastos y ver tu resumen aquí.</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-top:4px;">
+              <button type="button" class="btn-primary" data-action="new-period">
+                + <span id="btnHomeFirstBudgetTxt">Crear Primer Presupuesto</span>
+              </button>
+              <button type="button" class="btn-secondary" data-action="open-settings" data-cat="files">
+                <span id="btnHomeImportTxt">Importar Respaldo / Excel</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="homeDataWrap">
+          <div id="tourCardHomeHero" class="card">
+            <div class="home-hero">
+              <div style="display:flex; flex-direction:column; gap:10px;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <span id="homeBadgeLatest" class="badge-soft">Presupuesto Más Reciente</span>
+                  <span id="homeDatePill" class="mini-summary-pill">09 dic 2026</span>
+                </div>
+                <div id="homePeriodTitle" style="font-size:20px; font-weight:900; letter-spacing:-0.02em;">Presupuesto</div>
+                <div id="homeRegionTag" class="topbar-sub">—</div>
+
+                <div style="display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; margin-top:4px;">
+                  <div style="padding:10px; border-radius:12px; background:var(--bg-subtle);">
+                    <div id="homeLblReal" class="kpi-lbl">Fondos Reales</div>
+                    <div id="homeValReal" style="font-size:17px; font-weight:900; color:var(--green); margin-top:2px;">$0.00</div>
+                  </div>
+                  <div style="padding:10px; border-radius:12px; background:var(--bg-subtle);">
+                    <div id="homeLblFree" class="kpi-lbl">Balance Libre</div>
+                    <div id="homeValFree" style="font-size:17px; font-weight:900; color:var(--accent-ink); margin-top:2px;">$0.00</div>
+                  </div>
+                </div>
+
+                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+                  <button type="button" class="btn-primary" data-action="open-full-budget">
+                    <span id="btnOpenBudgetTxt">Abrir Presupuesto Completo</span> →
+                  </button>
+                  <button type="button" class="btn-secondary" data-action="new-period">
+                    + <span id="btnHomeNewTxt">Nuevo Corte</span>
+                  </button>
+                  <button type="button" class="btn-secondary" data-action="open-room">
+                    <span id="btnHomeRoomTxt">Sala Compartida</span>
+                  </button>
+                </div>
+              </div>
+
+              <div style="display:flex; flex-direction:column; align-items:center; gap:8px;">
+                <div class="ring-wrap">
+                  <svg width="148" height="148" viewBox="0 0 148 148">
+                    <circle cx="74" cy="74" r="60" fill="none" stroke="var(--border)" stroke-width="13"/>
+                    <circle id="homeRingArc" cx="74" cy="74" r="60" fill="none" stroke="var(--accent)" stroke-width="13" stroke-linecap="round" stroke-dasharray="377" stroke-dashoffset="377" transform="rotate(-90 74 74)" style="transition:stroke-dashoffset 0.4s ease;"/>
+                  </svg>
+                  <div class="ring-center">
+                    <div id="homeRingPct" style="font-size:22px; font-weight:900;">0%</div>
+                    <div id="homeRingSub" style="font-size:10.5px; font-weight:700; color:var(--text-muted);">Gastado</div>
+                  </div>
+                </div>
+                <div id="homeRingCaption" class="hint-txt">Proyectado: $0.00 • Gastado: $0.00</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Home Mini Category Snapshot -->
+          <div class="card">
+            <div class="sec-head" style="margin-bottom:10px;">
+              <div id="homeDistTitle" class="sec-title">Distribución del Corte Actual</div>
+              <span id="homeItemsCount" class="mini-summary-pill">0 partidas</span>
+            </div>
+            <div id="homeCatBars" style="display:flex; flex-direction:column; gap:9px;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: FULL BUDGET & PAYROLL CALCULATOR -->
+      <section id="viewBudget" class="app-view hidden">
+        <div id="budgetEmptyCard" class="card hidden">
+          <div class="empty-slate" style="padding:32px 18px;">
+            <div class="empty-icon-circle">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </div>
+            <div id="budEmptyTitle" style="font-size:18px; font-weight:900;">Ningún presupuesto activo</div>
+            <div id="budEmptyDesc" class="topbar-sub" style="max-width:400px;">Crea un corte nuevo para empezar a registrar tus ingresos, reglas fiscales y gastos.</div>
+            <button type="button" class="btn-primary" data-action="new-period">
+              + <span id="btnBudFirstTxt">Crear Primer Presupuesto</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="budgetDataWrap">
+          <!-- Budget View Sub-Tabs -->
+          <div id="budgetSubTabBar" class="budget-subtabs" role="tablist" aria-label="Budget sections">
+            <span id="budgetSubTabIndicator" class="budget-subtab-indicator" aria-hidden="true"></span>
+            <button type="button" id="budgetSubTabOverview" class="budget-subtab-btn is-active" role="tab" aria-selected="true" aria-controls="budgetPanelOverview" data-action="set-budget-subtab" data-subtab="overview">Resumen y Fondos</button>
+            <button type="button" id="budgetSubTabExpenses" class="budget-subtab-btn" role="tab" aria-selected="false" aria-controls="budgetPanelExpenses" data-action="set-budget-subtab" data-subtab="expenses">Gastos y Reparto</button>
+            <button type="button" id="budgetSubTabInsights" class="budget-subtab-btn" role="tab" aria-selected="false" aria-controls="budgetPanelInsights" data-action="set-budget-subtab" data-subtab="insights">Análisis</button>
+          </div>
+
+          <!-- SUB-TAB 1: OVERVIEW & FUNDS -->
+          <div id="budgetPanelOverview" class="budget-subpanel" role="tabpanel" aria-labelledby="budgetSubTabOverview" data-budget-panel="overview">
+          <!-- Step 1: Active Period Selector (Natural Date Format + Clean 2-Row Layout) -->
+          <div id="tourCardPeriod" class="card">
+            <div class="period-header-stack">
+              <div class="period-top-row">
+                <div class="field-grp">
+                  <label id="lblActivePeriod" class="field-lbl">Presupuesto Activo</label>
+                  <div id="periodSelectWrap" class="period-picker">
+                    <button type="button" id="periodSelectBtn" class="period-picker-btn" data-action="toggle-period-picker" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lblActivePeriod periodSelectDate periodSelectText">
+                      <span class="period-picker-main">
+                        <span id="periodSelectDate" class="period-picker-date"></span>
+                        <span id="periodSelectText" class="period-picker-label"></span>
+                      </span>
+                      <span class="period-picker-chev" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                      </span>
+                    </button>
+                    <div id="periodSelectMenu" class="period-picker-menu" role="listbox" aria-labelledby="lblActivePeriod" aria-hidden="true"></div>
+                  </div>
+                </div>
+                <div style="display:flex; gap:6px; justify-content:flex-end;">
+                  <button type="button" class="btn-primary" data-action="new-period">+ <span id="btnNewCutTxt">Nuevo</span></button>
+                  <button type="button" class="btn-secondary" style="color:var(--red);" data-action="delete-period" title="Eliminar corte" aria-label="Eliminar corte">✕</button>
+                </div>
+              </div>
+              <div class="period-meta-row">
+                <div class="field-grp">
+                  <label id="lblPeriodTitle" class="field-lbl" for="periodTitleInp">Nombre del Corte</label>
+                  <input type="text" id="periodTitleInp" class="input" placeholder="Ej. Quincena Principal" />
+                </div>
+                <div class="field-grp">
+                  <label id="lblPeriodDate" class="field-lbl" for="periodDateInp">Fecha del Corte</label>
+                  <div class="date-picker-btn" title="Cambiar fecha">
+                    <span id="periodDateNaturalTxt">09 dic 2026</span>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+                    <input type="date" id="periodDateInp" class="date-picker-native" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 2: Calculator -->
+          <div id="tourCardPayroll" class="card">
+            <div class="sec-head" style="cursor:pointer;" data-action="toggle-calc-sec" data-sec="main">
+              <div style="min-width:0; flex:1 1 200px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span id="secPayrollTitle" class="sec-title">Calculadora de Ingresos, Reglas y Extras</span>
+                <span id="calcMainSummaryPill" class="badge-soft hidden"></span>
+              </div>
+              <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+                <label style="display:inline-flex; align-items:center; gap:6px; background:var(--bg-subtle); padding:5px 10px; border-radius:999px; font-size:11.5px; font-weight:700;" onclick="event.stopPropagation()">
+                  <input type="checkbox" id="syncPayrollChk" />
+                  <span id="lblSyncChk">Sincronizar Neto</span>
+                </label>
+                <button type="button" class="btn-secondary" style="padding:5px 10px; font-size:11.5px;" data-action="add-earner">+ <span id="btnAddPersonTxt">Persona</span></button>
+                <button type="button" class="chev-btn" id="chevCalcMain" data-action="toggle-calc-sec" data-sec="main" aria-label="Toggle calculator">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <div id="payrollBody">
+              <!-- Sub-section A: Optional Per-Period Country & Currency Override -->
+              <div id="tourCardRegion" class="sub-box">
+                <div class="sub-box-head" data-action="toggle-calc-sec" data-sec="region">
+                  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;">
+                    <span id="subRegionTitle" style="font-size:13px; font-weight:800;">País y Moneda de este Corte</span>
+                    <span id="regionSummaryPill" class="mini-summary-pill">Configuración Global</span>
+                  </div>
+                  <button type="button" class="chev-btn" id="chevCalcRegion" data-action="toggle-calc-sec" data-sec="region" aria-label="Toggle region">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+
+                <div id="regionSubBody" class="sub-box-body">
+                  <div class="hint-txt" id="regionOverrideHint" style="margin-bottom:8px;">
+                    Hereda automáticamente tu país y moneda de <strong>Configuración</strong>. Cambia aquí solo si este corte específico es en otro país o divisa.
+                  </div>
+                  <div class="region-bar">
+                    <div class="field-grp">
+                      <label id="lblCountryRule" class="field-lbl" for="countryRuleSel">País de Reglas (Este Corte)</label>
+                      <select id="countryRuleSel" class="select" style="background:var(--bg-card);"></select>
+                    </div>
+
+                    <div class="field-grp">
+                      <label id="lblBudgetCurr" class="field-lbl" for="budgetCurrSel">Moneda (Este Corte)</label>
+                      <select id="budgetCurrSel" class="select" style="background:var(--bg-card);"></select>
+                    </div>
+
+                    <div class="field-grp">
+                      <label id="lblFxRate" class="field-lbl" for="fxRateInp">Tasa a Moneda Base (1 Corte = X Base)</label>
+                      <input type="text" inputmode="decimal" id="fxRateInp" class="input" style="background:var(--bg-card);" placeholder="1" />
+                    </div>
+                  </div>
+
+                  <!-- Venezuela Multi-Rate Quick Reference -->
+                  <div id="veRateBar" class="hidden" style="margin-top:10px; padding:11px 12px; border-radius:12px; background:var(--accent-soft); border:1px dashed var(--accent);">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:7px;">
+                      <span style="font-size:11.5px; font-weight:800; color:var(--accent-ink);">Referencia Cambiaria Venezuela (Cobro / Equivalencia BCV vs. Paralelo)</span>
+                      <span id="veGapBadge" class="mini-summary-pill" style="color:var(--accent-ink);">Brecha: 0%</span>
+                    </div>
+                    <div style="display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px;">
+                      <div class="field-grp"><label class="field-lbl" for="veBcvInp">Tasa BCV (Bs./$)</label><input type="text" inputmode="decimal" id="veBcvInp" class="input" style="background:var(--bg-card);" placeholder="0.00" /></div>
+                      <div class="field-grp"><label class="field-lbl" for="veEurInp">Tasa Euro BCV (Bs./€)</label><input type="text" inputmode="decimal" id="veEurInp" class="input" style="background:var(--bg-card);" placeholder="0.00" /></div>
+                      <div class="field-grp"><label class="field-lbl" for="veParInp">Tasa Paralelo / USDT</label><input type="text" inputmode="decimal" id="veParInp" class="input" style="background:var(--bg-card);" placeholder="0.00" /></div>
+                    </div>
+                    <div id="veCompareOut" class="topbar-sub" style="margin-top:7px; font-weight:700; color:var(--text-main);"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Sub-section B: Individual Person / Payroll Cards -->
+              <div id="earnersGrid" class="earners-grid"></div>
+              <div id="earnersEmptySlate" class="empty-slate hidden" style="margin-top:12px;">
+                <div id="emptyEarnersTxt" style="font-size:13px; font-weight:700; color:var(--text-muted);">Sin personas añadidas en este presupuesto</div>
+                <button type="button" class="btn-primary" data-action="add-earner">+ <span id="btnEmptyAddPersonTxt">Añadir Persona</span></button>
+              </div>
+
+              <!-- Sub-section C: Extra Incomes -->
+              <div id="tourCardExtra" class="sub-box">
+                <div class="sub-box-head" data-action="toggle-calc-sec" data-sec="extra">
+                  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; flex:1;">
+                    <span id="secExtraTitle" style="font-size:13px; font-weight:800;">Ingresos Extra / Saldos / Reembolsos</span>
+                    <span id="extraTotalBadge" class="badge-soft">Extra: $0.00</span>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:6px;">
+                    <button type="button" class="btn-secondary" style="padding:5px 9px; font-size:11.5px; background:var(--bg-card);" data-action="add-extra">+ <span id="btnAddExtraTxt">Añadir</span></button>
+                    <button type="button" class="chev-btn" id="chevCalcExtra" data-action="toggle-calc-sec" data-sec="extra" aria-label="Toggle extra income">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div id="extraSubBody" class="sub-box-body">
+                  <div id="secExtraSub" class="topbar-sub" style="margin-bottom:4px;">Saldo previo en cuenta, deudas cobradas o bonos</div>
+                  <div id="extraList"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Step 3: Summary KPIs -->
+          <div id="tourCardKpis" class="kpi-grid">
+            <div class="kpi-card">
+              <div id="kpiProjLbl" class="kpi-lbl">Fondos Proyectados</div>
+              <div id="projFundsVal" class="kpi-val" style="color:var(--accent-ink);">$0.00</div>
+              <div id="kpiProjSub" class="hint-txt" style="margin-top:4px;">Nómina + Ingresos extra</div>
+            </div>
+
+            <div class="kpi-card">
+              <div id="kpiRealLbl" class="kpi-lbl">Fondos Reales (Banco)</div>
+              <div id="realFundsVal" class="kpi-val" style="color:var(--green);">$0.00</div>
+              <div id="kpiRealDelta" class="kpi-delta is-neutral">$0.00 vs. proyectado</div>
+              <div id="kpiRealSub" class="hint-txt" style="margin-top:3px;">Depósito recibido + extras</div>
+            </div>
+          </div>
+          </div><!-- /#budgetPanelOverview -->
+
+          <!-- SUB-TAB 2: EXPENSES & SPLIT -->
+          <div id="budgetPanelExpenses" class="budget-subpanel hidden" role="tabpanel" aria-labelledby="budgetSubTabExpenses" data-budget-panel="expenses">
+            <!-- Step 5: Budget Category Blocks -->
+            <div id="tourCardBlocks">
+              <div class="cat-toolbar">
+                <div class="cat-chips-row">
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="all" id="tabAll">Todas</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="fixed" id="tabFixed">1. Fijos</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="variable" id="tabVar">2. Variables</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="debt" id="tabDebt">3. Deudas</button>
+                  <button type="button" class="btn-secondary cat-chip-btn" data-action="set-cattab" data-tab="savings" id="tabSav">4. Ahorros</button>
+                </div>
+                <div class="cat-collapse-row">
+                  <button type="button" class="btn-secondary cat-util-btn" data-action="expand-all" id="btnExpAll">Expandir</button>
+                  <button type="button" class="btn-secondary cat-util-btn" data-action="collapse-all" id="btnColAll">Contraer</button>
+                </div>
+              </div>
+              <div id="blocksContainer"></div>
+            </div>
+
+            <!-- Step 4: Responsibility Split (>= 2 active people) -->
+            <div id="splitCard" class="card hidden">
+              <div class="sec-head" style="cursor:pointer;" data-action="toggle-split">
+                <div style="min-width:0; flex:1 1 200px;">
+                  <div id="secSplitTitle" class="sec-title">Reparto de Responsabilidad</div>
+                  <div id="secSplitSub" class="topbar-sub">Divide los gastos compartidos según los ingresos activos</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <select id="splitBaseSelect" class="select" style="width:auto; font-size:12px;" onclick="event.stopPropagation()" aria-label="Base de reparto">
+                    <option id="optBaseBud" value="budgeted">Sobre Presupuestado</option>
+                    <option id="optBaseReal" value="real">Sobre Gastado Real</option>
+                  </select>
+                  <button type="button" class="chev-btn" id="chevSplitBtn" data-action="toggle-split" aria-label="Toggle split">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div id="splitBody" style="margin-top:12px;">
+                <div style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
+                  <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="proportional" id="btnSplitProp">Proporcional al Ingreso</button>
+                  <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="equal" id="btnSplitEq">50% / 50%</button>
+                  <button type="button" class="btn-secondary" data-action="set-split-mode" data-mode="custom" id="btnSplitCust">Manual %</button>
+                </div>
+                <div id="splitGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:10px;"></div>
+              </div>
+            </div>
+          </div><!-- /#budgetPanelExpenses -->
+
+          <!-- SUB-TAB 3: INSIGHTS -->
+          <div id="budgetPanelInsights" class="budget-subpanel hidden" role="tabpanel" aria-labelledby="budgetSubTabInsights" data-budget-panel="insights">
+            <!-- Step 6: Category Progress Chart & Dual Donut -->
+            <div id="tourCardResults" class="card">
+              <div class="sec-head" style="margin-bottom:4px;">
+                <div>
+                  <div id="resSecTitle" class="sec-title">Resultados y Avance por Categoría</div>
+                  <div id="resSecSub" class="topbar-sub">Doble anillo comparativo: Proyectado / Plan (exterior) vs. Gasto Real (interior)</div>
+                </div>
+                <span id="resOverallBadge" class="badge-soft">0% ejecutado</span>
+              </div>
+
+              <div class="results-grid">
+                <div id="resultsCatBars" style="display:flex; flex-direction:column; gap:10px;"></div>
+
+                <div class="donut-panel">
+                  <div id="resultsDonutScaleKey" class="donut-scale-key"></div>
+                  <div class="ring-wrap ring-wrap-dual">
+                    <svg id="resultsDonutSvg" width="196" height="196" viewBox="0 0 200 200" role="img" aria-label="Projected vs Actual spending chart"></svg>
+                    <div class="ring-center ring-center-dual">
+                      <div id="donutCenterLbl" class="donut-center-lbl">Gastado</div>
+                      <div id="donutCenterVal" class="donut-center-val">$0.00</div>
+                      <div id="donutCenterSub" class="donut-center-sub hidden"></div>
+                    </div>
+                  </div>
+                  <div id="resultsDonutEmptyHint" class="donut-empty-hint hidden">Sin registros aún</div>
+                  <div id="resultsDonutLegend" class="legend-grid"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 8-Card Summary Grid -->
+            <div id="tourCardSummaryGrid" class="card summary-grid-card">
+              <div id="summaryGridCaption" class="hint-txt summary-grid-caption">Las métricas de gasto y variación reflejan los registros de Gastos y Reparto.</div>
+              <div id="finalMetricsStrip" class="final-metrics-strip"></div>
+            </div>
+
+            <!-- Quick Comparison Notes -->
+            <div id="insightsNotesCard" class="card">
+              <div class="sec-head" style="margin-bottom:8px;">
+                <div>
+                  <div id="insightsNotesTitle" class="sec-title">Notas de Comparación Rápida</div>
+                  <div id="insightsNotesSub" class="topbar-sub">Lectura rápida de tu corte frente al plan y los fondos reales</div>
+                </div>
+              </div>
+              <div id="insightsNotesList" class="insights-notes-list"></div>
+            </div>
+          </div><!-- /#budgetPanelInsights -->
+        </div>
+      </section>
+
+      <!-- VIEW 3: HISTORY BY DATE -->
+      <section id="viewHistory" class="app-view hidden">
+        <div class="card">
+          <div class="sec-head" style="margin-bottom:12px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div id="histTitle" class="sec-title">Registro por Fechas</div>
+              <span id="histTotalCountPill" class="badge-soft">0</span>
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn-secondary" data-action="switch-view" data-view="annual" id="btnHistAnnualTxt">Reporte Completo</button>
+              <button type="button" class="btn-secondary hidden" data-action="toggle-hist-select" id="btnHistSelectTxt">Seleccionar</button>
+              <button type="button" class="btn-primary" data-action="new-period">+ <span id="btnHistNewTxt">Nuevo Corte</span></button>
+            </div>
+          </div>
+
+          <div id="histExplorerControls" class="explorer-bar hidden">
+            <div class="search-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input type="search" id="histSearchInp" class="search-input" placeholder="Buscar por fecha, mes (ej. Diciembre) o nombre..." aria-label="Buscar cortes" />
+            </div>
+
+            <div class="explorer-toolbar">
+              <div class="view-pills" role="group" aria-label="View mode">
+                <button type="button" class="view-pill-btn active" data-action="set-hist-view" data-mode="folders" id="btnViewFolders">Carpetas por Mes</button>
+                <button type="button" class="view-pill-btn" data-action="set-hist-view" data-mode="list" id="btnViewList">Lista</button>
+                <button type="button" class="view-pill-btn" data-action="set-hist-view" data-mode="grid" id="btnViewGrid">Miniatura</button>
+              </div>
+
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <select id="histSortSel" class="select" style="width:auto; padding:5px 8px; font-size:11.5px;" aria-label="Ordenar por">
+                  <option value="date" id="optSortDate">Fecha</option>
+                  <option value="name" id="optSortName">Nombre</option>
+                  <option value="amount" id="optSortAmount">Monto</option>
+                </select>
+                <button type="button" class="icon-btn" style="width:30px; height:30px; font-size:12px;" data-action="toggle-hist-sort-dir" id="btnHistSortDir" title="Cambiar orden" aria-label="Cambiar orden">↓</button>
+                <label style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; font-weight:700; padding:5px 9px; border-radius:10px; background:var(--bg-subtle); border:1px solid var(--border); cursor:pointer;">
+                  <input type="checkbox" id="histShowDetailsChk" checked />
+                  <span id="lblHistDetails">Detalles</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div id="histBulkBar" class="hidden" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 12px; border-radius:12px; background:var(--bg-subtle); border:1px solid var(--border); margin-bottom:10px;">
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <button type="button" class="btn-secondary" style="padding:6px 10px; font-size:11.5px; background:var(--bg-card);" data-action="hist-select-all" id="btnHistSelAll">Seleccionar todo</button>
+              <span id="histSelCountPill" class="badge-soft">0 seleccionados</span>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button type="button" class="btn-danger" style="padding:6px 11px; font-size:11.5px;" data-action="open-bulk-delete" id="btnHistDelSel" disabled>Eliminar seleccionados (0)</button>
+              <button type="button" class="btn-secondary" style="padding:6px 10px; font-size:11.5px; background:var(--bg-card);" data-action="toggle-hist-select" id="btnHistCancelSel">Cancelar</button>
+            </div>
+          </div>
+
+          <div id="histEmptySlate" class="empty-slate hidden">
+            <div class="empty-icon-circle">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+            </div>
+            <div id="histEmptyTitle" style="font-size:14.5px; font-weight:800;">Aún no hay presupuestos registrados</div>
+            <div id="histEmptyDesc" class="topbar-sub">Cuando crees tu primer presupuesto por fecha aparecerá listado aquí.</div>
+          </div>
+
+          <div id="historyList" style="display:flex; flex-direction:column; gap:10px;"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: ANNUAL REPORT -->
+      <section id="viewAnnual" class="app-view hidden">
+        <div class="card">
+          <div class="sec-head" style="margin-bottom:12px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div id="annTitle" class="sec-title">Reporte Anual Completo</div>
+              <span id="annBaseCurrBadge" class="badge-soft">USD</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <select id="annYearSel" class="select" style="width:auto; padding:5px 9px; font-size:12px;" aria-label="Año del reporte"></select>
+              <div class="view-pills">
+                <button type="button" class="view-pill-btn active" data-action="set-ann-mode" data-mode="summary" id="btnAnnSummary">Resumen</button>
+                <button type="button" class="view-pill-btn" data-action="set-ann-mode" data-mode="full" id="btnAnnFull">Todos los Cortes</button>
+              </div>
+            </div>
+          </div>
+          <div id="annFxNotice" class="hint-txt hidden" style="margin-bottom:10px;"></div>
+          <div id="annualSummary" class="kpi-grid"></div>
+          <div id="annualBreakdown" style="display:flex; flex-direction:column; gap:10px;"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: FULL-SCREEN PHONE-STYLE SETTINGS -->
+      <section id="viewSettings" class="app-view settings-view hidden" aria-labelledby="setPageTitle">
+        <div class="settings-shell">
+          <div class="settings-header">
+            <button type="button" class="settings-back-btn" id="btnSettingsBack" data-action="settings-back">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="15 18 9 12 15 6" />
+              </svg>
+              <span id="btnSettingsBackTxt">Volver</span>
+            </button>
+            <div class="settings-title-block">
+              <h1 id="setPageTitle" class="settings-page-title">Configuración</h1>
+              <p id="setPageSub" class="settings-page-sub">Preferencias generales, apariencia y respaldos</p>
+            </div>
+          </div>
+
+          <!-- ROOT MENU: 4 MAIN CATEGORIES -->
+          <div id="settingsMenuView" class="settings-menu-wrap">
+            <div class="settings-list-card" role="navigation" aria-label="Categorías de configuración">
+              <button type="button" class="settings-cat-row" data-action="settings-open-cat" data-cat="region">
+                <span class="settings-cat-icon cat-region" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="10"/>
+                    <line x1="2" y1="12" x2="22" y2="12"/>
+                    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+                  </svg>
+                </span>
+                <span class="settings-cat-meta">
+                  <span id="setCatRegionTitle" class="settings-cat-title">Región e Idioma</span>
+                  <span id="setCatRegionSub" class="settings-cat-sub">Estados Unidos · USD · Español</span>
+                </span>
+                <span class="settings-cat-chev" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </span>
+              </button>
+
+              <button type="button" class="settings-cat-row" data-action="settings-open-cat" data-cat="appearance">
+                <span class="settings-cat-icon cat-appearance" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="4"/>
+                    <path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+                  </svg>
+                </span>
+                <span class="settings-cat-meta">
+                  <span id="setCatAppearanceTitle" class="settings-cat-title">Apariencia y Tema</span>
+                  <span id="setCatAppearanceSub" class="settings-cat-sub">Claro Original · Royal Purple</span>
+                </span>
+                <span class="settings-cat-chev" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </span>
+              </button>
+
+              <button type="button" class="settings-cat-row" data-action="settings-open-cat" data-cat="files">
+                <span class="settings-cat-icon cat-files" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                  </svg>
+                </span>
+                <span class="settings-cat-meta">
+                  <span id="setCatFilesTitle" class="settings-cat-title">Archivos y Respaldos</span>
+                  <span id="setCatFilesSub" class="settings-cat-sub">Importar Excel/CSV/JSON, exportar o compartir plantilla</span>
+                </span>
+                <span class="settings-cat-chev" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </span>
+              </button>
+
+              <button type="button" class="settings-cat-row" data-action="settings-open-cat" data-cat="system">
+                <span class="settings-cat-icon cat-system" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  </svg>
+                </span>
+                <span class="settings-cat-meta">
+                  <span id="setCatSystemTitle" class="settings-cat-title">Sistema y Datos</span>
+                  <span id="setCatSystemSub" class="settings-cat-sub">Restaurar ajustes o borrar datos financieros</span>
+                </span>
+                <span class="settings-cat-chev" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <!-- SUBPAGES -->
+          <div id="settingsSubView" class="settings-sub-wrap hidden">
+            <!-- SUBPAGE 1: REGION & LANGUAGE -->
+            <div id="setPanelRegion" class="settings-sub-panel hidden">
+              <div class="card settings-panel-card">
+                <div id="setGrpRegion" class="set-group-title">País y Moneda Predeterminados</div>
+                <div id="setRegionDesc" class="hint-txt">Todos los presupuestos nuevos heredarán este país de reglas y moneda automáticamente (puedes cambiarlo en cortes individuales si lo necesitas).</div>
+                <div class="settings-fields-grid">
+                  <div class="field-grp">
+                    <label id="lblDefaultCountry" class="field-lbl" for="defaultCountrySel">País por Defecto</label>
+                    <select id="defaultCountrySel" class="select"></select>
+                  </div>
+                  <div class="field-grp">
+                    <label id="lblDefaultCurrency" class="field-lbl" for="defaultCurrencySel">Moneda por Defecto</label>
+                    <select id="defaultCurrencySel" class="select"></select>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card settings-panel-card">
+                <div id="setGrpLang" class="set-group-title">Idioma / Language</div>
+                <div class="grid-2">
+                  <button type="button" class="btn-secondary btn-seg-choice" id="btnLangEs" data-action="set-lang" data-lang="es">Español</button>
+                  <button type="button" class="btn-secondary btn-seg-choice" id="btnLangEn" data-action="set-lang" data-lang="en">English</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- SUBPAGE 2: APPEARANCE & THEME -->
+            <div id="setPanelAppearance" class="settings-sub-panel hidden">
+              <div class="card settings-panel-card">
+                <div id="setGrpTheme" class="set-group-title">Tema de Apariencia</div>
+                <div id="setThemeDesc" class="hint-txt">Se guarda automáticamente en este dispositivo con contraste optimizado en textos y tarjetas.</div>
+                <div class="theme-grid" id="themeOptionsGrid">
+                  <button type="button" class="theme-card" id="btnThemeLight" data-action="set-theme" data-theme="light" aria-pressed="true">
+                    <div class="theme-mini-preview" style="background:#f4f5f8; border-color:#dfe3ec;">
+                      <div class="theme-mini-surface" style="background:#ffffff; border-color:#dfe3ec;">
+                        <span class="theme-mini-bar" style="background:#121521;"></span>
+                        <span class="theme-mini-bar short" style="background:#5d6478;"></span>
+                      </div>
+                      <span class="theme-mini-dot"></span>
+                    </div>
+                    <div class="theme-card-meta">
+                      <span class="theme-card-name" id="btnThemeLightTxt">Claro Original</span>
+                      <span class="theme-card-check" aria-hidden="true">✓</span>
+                    </div>
+                  </button>
+
+                  <button type="button" class="theme-card" id="btnThemeCream" data-action="set-theme" data-theme="cream" aria-pressed="false">
+                    <div class="theme-mini-preview" style="background:#f5efe6; border-color:#dcd0be;">
+                      <div class="theme-mini-surface" style="background:#fdfaf5; border-color:#dcd0be;">
+                        <span class="theme-mini-bar" style="background:#231c15;"></span>
+                        <span class="theme-mini-bar short" style="background:#5e5042;"></span>
+                      </div>
+                      <span class="theme-mini-dot"></span>
+                    </div>
+                    <div class="theme-card-meta">
+                      <span class="theme-card-name" id="btnThemeCreamTxt">Crema Cálido</span>
+                      <span class="theme-card-check" aria-hidden="true">✓</span>
+                    </div>
+                  </button>
+
+                  <button type="button" class="theme-card" id="btnThemeDark" data-action="set-theme" data-theme="dark" aria-pressed="false">
+                    <div class="theme-mini-preview" style="background:#0d1017; border-color:#2a3346;">
+                      <div class="theme-mini-surface" style="background:#161b26; border-color:#2a3346;">
+                        <span class="theme-mini-bar" style="background:#f3f5fa;"></span>
+                        <span class="theme-mini-bar short" style="background:#98a2b8;"></span>
+                      </div>
+                      <span class="theme-mini-dot"></span>
+                    </div>
+                    <div class="theme-card-meta">
+                      <span class="theme-card-name" id="btnThemeDarkTxt">Oscuro</span>
+                      <span class="theme-card-check" aria-hidden="true">✓</span>
+                    </div>
+                  </button>
+
+                  <button type="button" class="theme-card" id="btnThemeMidnight" data-action="set-theme" data-theme="midnight" aria-pressed="false">
+                    <div class="theme-mini-preview" style="background:#000000; border-color:#2e2e38;">
+                      <div class="theme-mini-surface" style="background:#08080a; border-color:#2e2e38;">
+                        <span class="theme-mini-bar" style="background:#ffffff;"></span>
+                        <span class="theme-mini-bar short" style="background:#b6b9c6;"></span>
+                      </div>
+                      <span class="theme-mini-dot"></span>
+                    </div>
+                    <div class="theme-card-meta">
+                      <span class="theme-card-name" id="btnThemeMidnightTxt">Medianoche</span>
+                      <span class="theme-card-check" aria-hidden="true">✓</span>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
+              <div class="card settings-panel-card">
+                <div id="setGrpAccent" class="set-group-title">Color de acento (10 opciones)</div>
+                <div id="accentSwatches" class="swatch-grid"></div>
+              </div>
+            </div>
+
+            <!-- SUBPAGE 3: FILES & BACKUPS -->
+            <div id="setPanelFiles" class="settings-sub-panel hidden">
+              <div class="card settings-panel-card">
+                <div id="setGrpData" class="set-group-title">Centro de Archivos y Respaldos</div>
+                <div id="setDataHelperTxt" class="hint-txt">Importa respaldos previos de NoxBudget (.json) o libros de Excel y CSV (.xlsx, .xls, .csv) con vista previa, exporta tus cuentas o comparte una copia en blanco.</div>
+                <div class="settings-actions-grid">
+                  <button type="button" class="btn-primary settings-action-btn" data-action="trigger-import" id="btnImpJsonTxt">Importar (.xlsx / .xls / .csv / .json)</button>
+                  <button type="button" class="btn-secondary settings-action-btn" data-action="export-json" id="btnExpJsonTxt">Respaldo JSON</button>
+                  <button type="button" class="btn-secondary settings-action-btn" data-action="export-csv" id="btnExpCsvTxt">Exportar para Excel (CSV)</button>
+                  <button type="button" class="btn-secondary settings-action-btn" data-action="open-share" id="btnShareCleanTxt">Plantilla Limpia (.html)</button>
+                </div>
+                <input type="file" id="importJsonFile" accept=".json,.xlsx,.xls,.csv,.tsv,.txt,application/json,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" class="hidden" />
+              </div>
+            </div>
+
+            <!-- SUBPAGE 4: SYSTEM & DATA -->
+            <div id="setPanelSystem" class="settings-sub-panel hidden">
+              <div class="card settings-panel-card">
+                <div id="setGrpReset" class="set-group-title">Limpieza y Ajustes</div>
+                <div class="settings-sys-row">
+                  <div class="settings-sys-copy">
+                    <div id="setResetDesc" class="hint-txt">Devuelve el idioma, país predeterminado, tema y color de acento a sus valores iniciales sin afectar tus presupuestos.</div>
+                  </div>
+                  <button type="button" class="btn-secondary" data-action="open-reset-settings" id="btnResetSettingsTxt">Restaurar Ajustes</button>
+                </div>
+                <div class="settings-sys-divider"></div>
+                <div class="settings-sys-row">
+                  <div class="settings-sys-copy">
+                    <div id="setDangerDesc" class="hint-txt">Elimina permanentemente todos tus presupuestos, ingresos y gastos registrados en este navegador.</div>
+                  </div>
+                  <button type="button" class="btn-secondary settings-danger-btn" data-action="open-delete-data" id="btnDeleteDataTxt">Borrar Todos los Datos</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: IMPORT PREVIEW (SHEETJS MULTI-TABLE) -->
+  <div id="importPreviewModal" class="modal-bg">
+    <div class="modal-box modal-wide imp-modal-shell">
+      <div class="imp-modal-head">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;">
+          <div id="impModTitle" class="sec-title" style="font-size:17px;">Vista Previa de Importación (Excel / CSV)</div>
+          <span id="impFileBadge" class="badge-soft">Archivo</span>
+        </div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar vista previa">✕</button>
+      </div>
+
+      <div class="imp-modal-scroll">
+        <div id="impMobileLargeNotice" class="imp-mobile-notice hidden" role="status" aria-live="polite">
+          <div class="imp-mobile-notice-head">
+            <div class="imp-mobile-notice-title-wrap">
+              <span class="imp-mobile-notice-icon" aria-hidden="true">⚠</span>
+              <strong id="impMobileNoticeTitle" class="imp-mobile-notice-title">Archivo grande detectado en pantalla pequeña</strong>
+            </div>
+            <button type="button" class="imp-mobile-notice-close" data-action="imp-dismiss-mobile-notice" aria-label="Ocultar aviso">✕</button>
+          </div>
+          <p id="impMobileNoticeBody" class="imp-mobile-notice-body"></p>
+        </div>
+
+        <div class="set-group" style="gap:8px;">
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:8px; align-items:end;">
+            <div class="field-grp">
+              <label id="impTargetModeLbl" class="field-lbl" for="impTargetModeSel">Destino de los datos</label>
+              <select id="impTargetModeSel" class="select" style="background:var(--bg-card);">
+                <option value="per_sheet" id="optImpTargetPerSheet">Cada pestaña como un corte independiente</option>
+                <option value="new" id="optImpTargetNew">Unir todo en un nuevo corte</option>
+                <option value="active" id="optImpTargetActive">Agregar al corte activo</option>
+              </select>
+            </div>
+            <div class="field-grp" id="impCutTitleGrp">
+              <label id="impCutTitleLbl" class="field-lbl" for="impCutTitleInp">Nombre del corte</label>
+              <input type="text" id="impCutTitleInp" class="input" style="background:var(--bg-card);" placeholder="Ej. Importado de Excel" />
+            </div>
+            <div class="field-grp" id="impCutDateGrp">
+              <label id="impCutDateLbl" class="field-lbl" for="impCutDateInp">Fecha del corte</label>
+              <input type="date" id="impCutDateInp" class="input" style="background:var(--bg-card);" />
+            </div>
+          </div>
+
+          <div id="impSheetsSection" class="imp-sheets-panel hidden">
+            <div class="imp-sheets-head">
+              <span id="impSheetsTitleLbl" class="field-lbl">Pestañas detectadas (elige cuáles cargar)</span>
+              <div style="display:flex; gap:6px;">
+                <button type="button" class="btn-secondary" style="padding:4px 9px; font-size:11px;" data-action="imp-sheets-all" id="btnImpSheetsAll">Todas</button>
+                <button type="button" class="btn-secondary" style="padding:4px 9px; font-size:11px;" data-action="imp-sheets-none" id="btnImpSheetsNone">Ninguna</button>
+              </div>
+            </div>
+            <div id="impSheetList" class="imp-sheet-list"></div>
+          </div>
+        </div>
+
+        <div id="impTableTabs" class="imp-table-tabs"></div>
+
+        <div class="imp-bulk-strip">
+          <span id="impVisibleCountTxt" class="hint-txt" style="font-weight:700;">0 filas visibles</span>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn-secondary" style="padding:5px 9px; font-size:11.5px; color:var(--green);" data-action="imp-bulk-kind" data-kind="income" id="btnImpBulkIncome">Visibles → Ingreso</button>
+            <button type="button" class="btn-secondary" style="padding:5px 9px; font-size:11.5px; color:var(--accent-ink);" data-action="imp-bulk-kind" data-kind="expense" id="btnImpBulkExpense">Visibles → Gasto</button>
+            <button type="button" class="btn-secondary" style="padding:5px 9px; font-size:11.5px;" data-action="imp-bulk-kind" data-kind="skip" id="btnImpBulkSkip">Omitir visibles</button>
+          </div>
+        </div>
+
+        <div class="imp-table-frame">
+          <div class="imp-table-scroll">
+            <table class="imp-preview-table">
+              <thead>
+                <tr>
+                  <th id="impThType" style="width:125px;">Cargar como</th>
+                  <th id="impThTable" style="width:130px;">Tabla / Hoja</th>
+                  <th id="impThConcept">Concepto</th>
+                  <th id="impThBudgeted" style="width:105px;">Presup. / Monto</th>
+                  <th id="impThReal" style="width:105px;">Gastado Real</th>
+                  <th id="impThCategory" style="width:145px;">Categoría / Banco</th>
+                </tr>
+              </thead>
+              <tbody id="impPreviewTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="imp-modal-foot">
+        <div id="impSummaryBar" class="imp-summary-bar"></div>
+
+        <div class="grid-2">
+          <button type="button" class="btn-secondary" data-action="close-modals" id="btnCancelImportPreview">Cancelar</button>
+          <button type="button" class="btn-primary" data-action="confirm-import-preview" id="btnConfirmImportPreview">Cargar Seleccionados</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRM DELETE ACTIVE PERIOD -->
+  <div id="deletePeriodModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="delPeriodTitle" class="sec-title" style="font-size:17px; color:var(--red);">Eliminar Corte</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar confirmación">✕</button>
+      </div>
+      <div class="warn-box">
+        <div id="delPeriodWarnTitle" style="font-size:13px; font-weight:800; color:var(--red);">¿Confirmas eliminar este corte?</div>
+        <div id="delPeriodTargetInfo" style="font-size:13px; font-weight:800; color:var(--text-main);"></div>
+        <p id="delPeriodWarnDesc" style="font-size:12.5px; color:var(--text-main);">
+          Esta acción eliminará permanentemente el presupuesto activo con todas sus partidas, compras e ingresos registrados.
+        </p>
+      </div>
+      <div class="grid-2">
+        <button type="button" class="btn-secondary" data-action="close-modals" id="btnCancelDelPeriod">Cancelar</button>
+        <button type="button" class="btn-danger" data-action="confirm-delete-period" id="btnConfirmDelPeriod">Eliminar Corte</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRM DELETE ALL DATA (TYPED CONFIRMATION) -->
+  <div id="deleteDataModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="delDataTitle" class="sec-title" style="font-size:17px; color:var(--red);">Borrar Todos los Datos</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar confirmación">✕</button>
+      </div>
+      <div class="warn-box">
+        <div id="delDataWarnTitle" style="font-size:13px; font-weight:800; color:var(--red);">Advertencia: Esta acción no se puede deshacer</div>
+        <p id="delDataWarnDesc" style="font-size:12.5px; color:var(--text-main);">
+          Se eliminarán permanentemente todos los presupuestos por fecha, cálculos de nómina, ingresos extra, recibos y gastos registrados. Tus preferencias de idioma, tema y color se conservarán.
+        </p>
+      </div>
+      <div class="field-grp">
+        <label id="delDataPromptLbl" class="field-lbl" for="delDataConfirmInp">Escribe BORRAR para confirmar:</label>
+        <input type="text" id="delDataConfirmInp" class="input" placeholder="BORRAR" autocomplete="off" />
+      </div>
+      <div class="grid-2">
+        <button type="button" class="btn-secondary" data-action="close-modals" id="btnCancelDelData">Cancelar</button>
+        <button type="button" class="btn-danger" id="btnConfirmDelData" data-action="confirm-delete-data" disabled>Borrar Datos</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRM RESET SETTINGS ONLY -->
+  <div id="resetSettingsModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="rstSetTitle" class="sec-title" style="font-size:17px;">Restaurar Ajustes</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar restauración">✕</button>
+      </div>
+      <p id="rstSetDesc" style="font-size:13px; color:var(--text-muted);">
+        Esto devolverá el idioma, el tema, el color de acento y los paneles contraídos a sus valores iniciales. Todos tus presupuestos y registros de nómina permanecerán intactos.
+      </p>
+      <div class="grid-2">
+        <button type="button" class="btn-secondary" data-action="close-modals" id="btnCancelRstSet">Cancelar</button>
+        <button type="button" class="btn-primary" data-action="confirm-reset-settings" id="btnConfirmRstSet">Restaurar Ajustes</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRM BULK DELETE PERIODS -->
+  <div id="bulkDeleteModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="bulkDelTitle" class="sec-title" style="font-size:17px; color:var(--red);">Eliminar Presupuestos</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar eliminación masiva">✕</button>
+      </div>
+      <div class="warn-box">
+        <div id="bulkDelWarnTitle" style="font-size:13px; font-weight:800; color:var(--red);">¿Confirmas la eliminación?</div>
+        <p id="bulkDelWarnDesc" style="font-size:12.5px; color:var(--text-main);">
+          Se eliminarán permanentemente los presupuestos seleccionados del historial.
+        </p>
+      </div>
+      <div class="grid-2">
+        <button type="button" class="btn-secondary" data-action="close-modals" id="btnCancelBulkDel">Cancelar</button>
+        <button type="button" class="btn-danger" data-action="confirm-bulk-delete" id="btnConfirmBulkDel">Eliminar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SHARED ROOM (JOINT BUDGETING) -->
+  <div id="roomModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="roomModTitle" class="sec-title" style="font-size:17px;">Sala Compartida</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar sala">✕</button>
+      </div>
+      <p id="roomModIntro" style="font-size:13px; color:var(--text-muted);">
+        Genera un código identificador de sala y un enlace local para coordinar un presupuesto en pareja o familia compartiendo tus respaldos JSON o plantillas HTML.
+      </p>
+
+      <div id="roomActivePanel" class="set-group hidden">
+        <div id="roomActiveLbl" class="set-group-title">Sala Activa (Local)</div>
+        <div id="roomCodeDisplay" class="room-code-box">NOX-000</div>
+        <div id="roomStatusDetail" class="topbar-sub" style="text-align:center;">Identificador guardado en este navegador</div>
+        <div class="grid-2">
+          <button type="button" class="btn-primary" data-action="copy-room-link" id="btnCopyRoomLink">Copiar Enlace</button>
+          <button type="button" class="btn-secondary" style="background:var(--bg-card); color:var(--red);" data-action="leave-room" id="btnLeaveRoom">Salir de Sala</button>
+        </div>
+        <div id="roomCopyFeedback" class="hint-txt" style="text-align:center;"></div>
+      </div>
+
+      <div id="roomSetupPanel" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="set-group">
+          <div id="roomStep1Lbl" class="set-group-title">1. Crear nueva sala</div>
+          <button type="button" class="btn-primary" style="width:100%;" data-action="create-room" id="btnCreateRoom">Generar Código de Sala</button>
+        </div>
+        <div class="set-group">
+          <div id="roomStep2Lbl" class="set-group-title">2. Unirse con un código</div>
+          <div style="display:flex; gap:8px;">
+            <input type="text" id="joinRoomInp" class="input" style="background:var(--bg-card); text-transform:uppercase; font-weight:800; letter-spacing:0.08em;" placeholder="Ej. NOX-842" aria-label="Código de sala" />
+            <button type="button" class="btn-primary" data-action="join-room" id="btnJoinRoom">Unirse</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SHARE BLANK TEMPLATE -->
+  <div id="shareModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="shareModTitle" class="sec-title" style="font-size:17px;">Compartir NoxBudget en Blanco</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar compartir">✕</button>
+      </div>
+      <p id="shareModDesc" style="font-size:13px; color:var(--text-muted);">
+        Descarga una copia limpia de <strong>NoxBudget.html</strong> completamente en $0.00, sin tus datos personales, lista para enviar a un amigo o familiar.
+      </p>
+      <button type="button" class="btn-primary" style="width:100%;" data-action="download-clean-template" id="btnDownloadTemplate">Descargar Plantilla Limpia (.html)</button>
+    </div>
+  </div>
+
+  <!-- MODAL: INSTALL PWA -->
+  <div id="installModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="installModTitle" class="sec-title" style="font-size:17px;">Instalar NoxBudget como App</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar instalar">✕</button>
+      </div>
+      <div id="installDirectWrap" class="hidden" style="display:flex; flex-direction:column; gap:8px;">
+        <button type="button" id="btnPwaInstallNow" class="btn-primary" style="width:100%;" data-action="trigger-pwa-install">Instalar NoxBudget ahora</button>
+      </div>
+      <div id="installInstalledNote" class="hint-txt hidden" style="font-weight:700; color:var(--green);">NoxBudget ya está instalada en este dispositivo.</div>
+      <div class="set-group" style="font-size:13px; line-height:1.5;">
+        <div id="installAndroidTxt"><strong>Android (Opera / Chrome):</strong> Toca el menú <strong>⋮</strong> y selecciona <strong>"Añadir a pantalla de inicio"</strong> o <strong>"Instalar aplicación"</strong>.</div>
+        <div id="installIosTxt"><strong>iPhone (Safari):</strong> Toca el botón <strong>Compartir</strong> abajo y elige <strong>"Añadir a pantalla de inicio"</strong>.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- COMPACT STICKY PERIOD SUMMARY BAR (SCROLL TRIGGERED ON BUDGET VIEW) -->
+  <div id="stickyPeriodBar" class="sticky-period-bar" aria-hidden="true">
+    <div class="sticky-period-inner">
+      <div class="sticky-period-title-wrap">
+        <span id="stickyPeriodName" class="sticky-period-name">—</span>
+      </div>
+      <div class="sticky-period-metrics">
+        <div class="sticky-metric">
+          <span id="stickyActFundsLbl" class="sticky-metric-lbl">Fondos</span>
+          <span id="stickyActFundsVal" class="sticky-metric-val is-green">$0.00</span>
+        </div>
+        <div class="sticky-metric">
+          <span id="stickyActSpendLbl" class="sticky-metric-lbl">Gastado</span>
+          <span id="stickyActSpendVal" class="sticky-metric-val">$0.00</span>
+        </div>
+        <div class="sticky-metric">
+          <span id="stickyFreeBalLbl" class="sticky-metric-lbl">Libre</span>
+          <span id="stickyFreeBalVal" class="sticky-metric-val is-green">$0.00</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FLOATING TOP-LEFT MENU BUTTON (SCROLL TRIGGERED) -->
+  <button type="button" id="floatingMenuBtn" class="floating-menu-btn" data-action="toggle-sidebar" aria-label="Abrir menú lateral" aria-hidden="true" tabindex="-1">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true">
+      <line x1="3" y1="6" x2="21" y2="6"/>
+      <line x1="3" y1="12" x2="21" y2="12"/>
+      <line x1="3" y1="18" x2="21" y2="18"/>
+    </svg>
+  </button>
+
+  <!-- FLOATING SPEED DIAL (+ QUICK ADD) -->
+  <div id="fabBackdrop" class="fab-backdrop" data-action="close-speed-dial" aria-hidden="true"></div>
+  <div id="speedDialWrap" class="speed-dial-wrap" aria-hidden="true">
+    <div id="speedDialMenu" class="speed-dial-menu" role="menu" aria-label="Añadir gasto por categoría" aria-hidden="true">
+      <button type="button" class="speed-dial-item" role="menuitem" data-action="speed-dial-add" data-cat="fixed" style="--sd-color:#7851A9;">
+        <span class="speed-dial-dot" style="background:#7851A9;"></span>
+        <span id="sdCatFixedTxt" class="speed-dial-lbl">Gastos Fijos</span>
+        <span class="speed-dial-plus" style="background:rgba(120,81,169,0.16); color:#7851A9;">+</span>
+      </button>
+      <button type="button" class="speed-dial-item" role="menuitem" data-action="speed-dial-add" data-cat="variable" style="--sd-color:#3b82f6;">
+        <span class="speed-dial-dot" style="background:#3b82f6;"></span>
+        <span id="sdCatVarTxt" class="speed-dial-lbl">Gastos Variables</span>
+        <span class="speed-dial-plus" style="background:rgba(59,130,246,0.16); color:#3b82f6;">+</span>
+      </button>
+      <button type="button" class="speed-dial-item" role="menuitem" data-action="speed-dial-add" data-cat="debt" style="--sd-color:#f59e0b;">
+        <span class="speed-dial-dot" style="background:#f59e0b;"></span>
+        <span id="sdCatDebtTxt" class="speed-dial-lbl">Deudas y Créditos</span>
+        <span class="speed-dial-plus" style="background:rgba(245,158,11,0.16); color:#f59e0b;">+</span>
+      </button>
+      <button type="button" class="speed-dial-item" role="menuitem" data-action="speed-dial-add" data-cat="savings" style="--sd-color:#10b981;">
+        <span class="speed-dial-dot" style="background:#10b981;"></span>
+        <span id="sdCatSavTxt" class="speed-dial-lbl">Ahorros e Inversión</span>
+        <span class="speed-dial-plus" style="background:rgba(16,185,129,0.16); color:#10b981;">+</span>
+      </button>
+    </div>
+    <button type="button" id="fabAddBtn" class="speed-dial-fab" data-action="toggle-speed-dial" aria-label="Añadir gasto rápido" aria-expanded="false" aria-controls="speedDialMenu" tabindex="-1">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
+  </div>
+
+  <!-- INTERACTIVE TOUR HUD -->
+  <div id="tourHud" class="tour-hud hidden" role="dialog" aria-modal="false" aria-labelledby="tourTitle" aria-describedby="tourDesc">
+    <div class="tour-hud-top">
+      <span id="tourStepPill" class="badge-soft">Paso 1 / 10</span>
+      <button type="button" id="tourSkipBtn" class="btn-secondary tour-skip-btn" data-action="end-tour">Omitir / Cerrar</button>
+    </div>
+    <div id="tourTitle" class="tour-hud-title"></div>
+    <div id="tourDesc" class="tour-hud-desc"></div>
+    <div class="tour-hud-actions">
+      <button type="button" id="tourPrevBtn" class="btn-secondary tour-nav-btn" data-action="tour-prev">← Anterior</button>
+      <button type="button" id="tourNextBtn" class="btn-primary tour-nav-btn" data-action="tour-next">Siguiente →</button>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
