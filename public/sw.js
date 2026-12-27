@@ -124,7 +124,8 @@ self.addEventListener("fetch", (event) => {
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_VERSION);
-    const cached = await cache.match(request);
+    const isNav = request.mode === "navigate";
+    const cached = await cache.match(request, isNav ? { ignoreSearch: true } : undefined);
     const validCached = cached && isValidForReq(cached) ? cached : null;
 
     const revalidatePromise = fetch(request)
@@ -144,7 +145,7 @@ self.addEventListener("fetch", (event) => {
     const fresh = await revalidatePromise;
     if (fresh) return fresh;
 
-    if (request.mode === "navigate") {
+    if (isNav) {
       const fallback = (await cache.match("./index.html")) || (await cache.match("./"));
       if (fallback) return fallback;
     }
