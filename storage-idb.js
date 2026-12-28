@@ -369,3 +369,239 @@ export async function idbGetOutboxCount(budgetId = DEFAULT_BUDGET_ID, dbOverride
   return pending.length;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Stage 3.5: Rolling Local Auto-Snapshots (10 real changes, keep last 10)    */
+/* -------------------------------------------------------------------------- */
+
+export const AUTO_SNAPSHOT_THRESHOLD = 10;
+export const AUTO_SNAPSHOT_MAX_KEEP = 10;
+
+const AUTO_SNAPSHOT_PREFIX = "__auto__:";
+const META_AUTO_SNAP_INDEX_PREFIX = "auto_snapshots_index:";
+const META_AUTO_SNAP_COUNTER_PREFIX = "auto_snapshot_changes:";
+
+let autoSnapSeq = 0;
+
+function computeSnapshotStats(stateObj) {
+  const periods = Array.isArray(stateObj && stateObj.periods) ? stateObj.periods : [];
+  let itemCount = 0;
+  for (let i = 0; i < periods.length; i++) {
+    const items = periods[i] && Array.isArray(periods[i].items) ? periods[i].items : [];
+    itemCount += items.length;
+  }
+  let sizeBytes = 0;
+  try {
+    sizeBytes = JSON.stringify(stateObj || {}).length;
+  } catch (_) {}
+  return {
+    periodCount: periods.length,
+    itemCount,
+    sizeBytes
+  };
+}
+
+function cloneSnapshotPayload(stateObj) {
+  try {
+    if (typeof structuredClone === "function") return structuredClone(stateObj);
+    return JSON.parse(JSON.stringify(stateObj));
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Reads the lightweight metadata index of rolling auto-snapshots (newest first).
+ */
+export async function idbListAutoSnapshots(budgetId = DEFAULT_BUDGET_ID, dbOverride = null) {
+  const bid = String(budgetId || DEFAULT_BUDGET_ID);
+  const raw = await idbGetMeta(`${META_AUTO_SNAP_INDEX_PREFIX}${bid}`, dbOverride);
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry) => entry && typeof entry === "object" && entry.id)
+    .slice()
+    .sort((a, b) => (Number(b.savedAt) || 0) - (Number(a.savedAt) || 0));
+}
+
+/**
+ * Creates a rolling local snapshot in the `snapshots` store under an isolated
+ * `__auto__:` key (leaving `snapshots[budgetId]` untouched) and rotates to keep
+ * only the newest `maxKeep` snapshots.
+ */
+export async function idbCreateAutoSnapshot(stateObj, {
+  budgetId = DEFAULT_BUDGET_ID,
+  reason = "auto_local",
+  changeCount = 0,
+  maxKeep = AUTO_SNAPSHOT_MAX_KEEP,
+  savedAt = null,
+  dbOverride = null
+} = {}) {
+  const db = dbOverride || await openNoxDb();
+  if (!db || !stateObj || typeof stateObj !== "object") return { ok: false, entry: null, evictedIds: [] };
+  const cloned = cloneSnapshotPayload(stateObj);
+  if (!cloned) return { ok: false, entry: null, evictedIds: [] };
+
+  const bid = String(budgetId || DEFAULT_BUDGET_ID);
+  const ts = Number.isFinite(Number(savedAt)) && Number(savedAt) > 0 ? Math.round(Number(savedAt)) : Date.now();
+  const limit = Math.max(1, Math.round(Number(maxKeep) || AUTO_SNAPSHOT_MAX_KEEP));
+  autoSnapSeq = (autoSnapSeq + 1) % 1000000;
+  const id = `${AUTO_SNAPSHOT_PREFIX}${bid}:${ts}_${String(autoSnapSeq).padStart(4, "0")}`;
+  const stats = computeSnapshotStats(cloned);
+
+  const entry = {
+    id,
+    budgetId: bid,
+    savedAt: ts,
+    reason: String(reason || "auto_local"),
+    changeCount: Math.max(0, Math.round(Number(changeCount) || 0)),
+    periodCount: stats.periodCount,
+    itemCount: stats.itemCount,
+    sizeBytes: stats.sizeBytes,
+    schemaVersion: cloned.schemaVersion || SYNC_SCHEMA_VERSION
+  };
+
+  try {
+    const existing = await idbListAutoSnapshots(bid, db);
+    const nextList = [entry, ...existing.filter((e) => e.id !== id)]
+      .sort((a, b) => (Number(b.savedAt) || 0) - (Number(a.savedAt) || 0) || String(b.id).localeCompare(String(a.id)));
+    const kept = nextList.slice(0, limit);
+    const evicted = nextList.slice(limit);
+
+    const tx = db.transaction([STORE_SNAPSHOTS, STORE_META], "readwrite");
+    const snapStore = tx.objectStore(STORE_SNAPSHOTS);
+    const metaStore = tx.objectStore(STORE_META);
+
+    snapStore.put({
+      budgetId: id,
+      schemaVersion: entry.schemaVersion,
+      savedAt: entry.savedAt,
+      reason: entry.reason,
+      isAutoSnapshot: true,
+      parentBudgetId: bid,
+      state: cloned
+    });
+    evicted.forEach((old) => {
+      snapStore.delete(old.id);
+    });
+    metaStore.put({
+      key: `${META_AUTO_SNAP_INDEX_PREFIX}${bid}`,
+      value: kept,
+      updatedAt: Date.now()
+    });
+    await txDone(tx);
+
+    return {
+      ok: true,
+      entry,
+      total: kept.length,
+      evictedIds: evicted.map((e) => e.id)
+    };
+  } catch (_) {
+    return { ok: false, entry: null, evictedIds: [] };
+  }
+}
+
+/**
+ * Loads the full state payload for a specific rolling auto-snapshot by ID.
+ */
+export async function idbLoadAutoSnapshot(snapshotId, dbOverride = null) {
+  const id = String(snapshotId || "");
+  if (!id || !id.startsWith(AUTO_SNAPSHOT_PREFIX)) return null;
+  const db = dbOverride || await openNoxDb();
+  if (!db) return null;
+  try {
+    const tx = db.transaction(STORE_SNAPSHOTS, "readonly");
+    const row = await requestToPromise(tx.objectStore(STORE_SNAPSHOTS).get(id));
+    return row && row.state && typeof row.state === "object" ? row.state : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Deletes a single rolling auto-snapshot and removes it from the index.
+ */
+export async function idbDeleteAutoSnapshot(snapshotId, budgetId = DEFAULT_BUDGET_ID, dbOverride = null) {
+  const id = String(snapshotId || "");
+  if (!id || !id.startsWith(AUTO_SNAPSHOT_PREFIX)) return false;
+  const db = dbOverride || await openNoxDb();
+  if (!db) return false;
+  try {
+    const bid = String(budgetId || DEFAULT_BUDGET_ID);
+    const existing = await idbListAutoSnapshots(bid, db);
+    const nextList = existing.filter((e) => e.id !== id);
+    const tx = db.transaction([STORE_SNAPSHOTS, STORE_META], "readwrite");
+    tx.objectStore(STORE_SNAPSHOTS).delete(id);
+    tx.objectStore(STORE_META).put({
+      key: `${META_AUTO_SNAP_INDEX_PREFIX}${bid}`,
+      value: nextList,
+      updatedAt: Date.now()
+    });
+    await txDone(tx);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+export async function idbGetAutoSnapshotCounter(budgetId = DEFAULT_BUDGET_ID, dbOverride = null) {
+  const bid = String(budgetId || DEFAULT_BUDGET_ID);
+  return Math.max(0, Number(await idbGetMeta(`${META_AUTO_SNAP_COUNTER_PREFIX}${bid}`, dbOverride)) || 0);
+}
+
+export async function idbSetAutoSnapshotCounter(value, budgetId = DEFAULT_BUDGET_ID, dbOverride = null) {
+  const bid = String(budgetId || DEFAULT_BUDGET_ID);
+  const safeVal = Math.max(0, Math.round(Number(value) || 0));
+  return idbSetMeta(`${META_AUTO_SNAP_COUNTER_PREFIX}${bid}`, safeVal, dbOverride);
+}
+
+/**
+ * Tracks real entity changes for a budget. Once the accumulated count reaches
+ * `threshold` (default 10), captures a rolling auto-snapshot (keeping max 10)
+ * and resets the counter to 0.
+ */
+export async function idbRecordAutoSnapshotProgress(deltaChanges, stateObj, {
+  budgetId = DEFAULT_BUDGET_ID,
+  reason = "auto_local",
+  threshold = AUTO_SNAPSHOT_THRESHOLD,
+  maxKeep = AUTO_SNAPSHOT_MAX_KEEP,
+  dbOverride = null
+} = {}) {
+  const delta = Math.max(0, Math.round(Number(deltaChanges) || 0));
+  if (delta <= 0) {
+    const current = await idbGetAutoSnapshotCounter(budgetId, dbOverride);
+    return { ok: true, count: current, snapshotTaken: false, entry: null, evictedIds: [] };
+  }
+  const db = dbOverride || await openNoxDb();
+  if (!db) return { ok: false, count: 0, snapshotTaken: false, entry: null, evictedIds: [] };
+
+  const bid = String(budgetId || DEFAULT_BUDGET_ID);
+  const thresh = Math.max(1, Math.round(Number(threshold) || AUTO_SNAPSHOT_THRESHOLD));
+  const prev = await idbGetAutoSnapshotCounter(bid, db);
+  const nextCount = prev + delta;
+
+  if (nextCount < thresh || !stateObj || typeof stateObj !== "object") {
+    await idbSetAutoSnapshotCounter(nextCount, bid, db);
+    return { ok: true, count: nextCount, snapshotTaken: false, entry: null, evictedIds: [] };
+  }
+
+  const snapRes = await idbCreateAutoSnapshot(stateObj, {
+    budgetId: bid,
+    reason,
+    changeCount: nextCount,
+    maxKeep,
+    dbOverride: db
+  });
+  if (snapRes.ok) {
+    await idbSetAutoSnapshotCounter(0, bid, db);
+    return {
+      ok: true,
+      count: 0,
+      snapshotTaken: true,
+      entry: snapRes.entry,
+      total: snapRes.total,
+      evictedIds: snapRes.evictedIds
+    };
+  }
+  await idbSetAutoSnapshotCounter(nextCount, bid, db);
+  return { ok: false, count: nextCount, snapshotTaken: false, entry: null, evictedIds: [] };
+}

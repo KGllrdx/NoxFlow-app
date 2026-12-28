@@ -83,9 +83,20 @@ import {
   flattenStateToEntities
 } from "./sync-schema.js";
 import {
+  IDB_VERSION,
+  AUTO_SNAPSHOT_THRESHOLD,
+  AUTO_SNAPSHOT_MAX_KEEP,
   isIndexedDbAvailable,
   openNoxDb,
   mirrorStateToIndexedDb,
+  idbSaveSnapshot,
+  idbLoadSnapshot,
+  idbCreateAutoSnapshot,
+  idbListAutoSnapshots,
+  idbLoadAutoSnapshot,
+  idbDeleteAutoSnapshot,
+  idbGetAutoSnapshotCounter,
+  idbRecordAutoSnapshotProgress,
   idbEnqueueOutboxOps,
   idbAckOutboxOps,
   idbClearSyncedOutbox,
@@ -2657,8 +2668,8 @@ function createFakeIdb() {
   };
   return {
     _stores: stores,
-    transaction(name) {
-      const map = stores[name];
+    transaction(names) {
+      const storeList = Array.isArray(names) ? names : [names];
       const tx = { oncomplete: null, onerror: null, onabort: null };
       let pending = 0;
       let finishScheduled = false;
@@ -2697,7 +2708,9 @@ function createFakeIdb() {
         set onerror(v) { tx.onerror = v; },
         get onabort() { return tx.onabort; },
         set onabort(v) { tx.onabort = v; },
-        objectStore() {
+        objectStore(storeName) {
+          const name = storeName || storeList[0];
+          const map = stores[name];
           const keyField = name === "meta" ? "key" : (name === "outbox" ? "opId" : (name === "snapshots" ? "budgetId" : "pk"));
           return {
             get: (k) => wrapReq(() => map.get(k)),
@@ -2909,4 +2922,101 @@ test("Stage 3: supabase/schema.sql enforces strict RLS + LWW trigger, sw.js prec
   assert.ok(swCode.includes("noxbudget-v13-pwa-4"));
 });
 
+test("Stage 3.5: rolling local auto-snapshots trigger every 10 real changes, keep newest 10, isolate live mirror, and restore accurately", async () => {
+  const fakeDb = createFakeIdb();
+  assert.equal(AUTO_SNAPSHOT_THRESHOLD, 10);
+  assert.equal(AUTO_SNAPSHOT_MAX_KEEP, 10);
+  assert.equal(IDB_VERSION, 1);
 
+  const liveState = defaultData();
+  liveState.periods = [{
+    id: "p_live",
+    date: "2026-12-01",
+    title: "Live",
+    earners: [],
+    extraIncomes: [],
+    items: [{ id: "i_live", name: "Renta", cat: "fixed", budgeted: "1000", real: "1000", purchases: [] }]
+  }];
+  assert.equal(await idbSaveSnapshot(liveState, "default", fakeDb), true);
+
+  // Zero changes should never increment or take a snapshot
+  const zeroRes = await idbRecordAutoSnapshotProgress(0, liveState, { dbOverride: fakeDb });
+  assert.equal(zeroRes.snapshotTaken, false);
+  assert.equal(zeroRes.count, 0);
+
+  // 9 real changes: still below threshold
+  const r1 = await idbRecordAutoSnapshotProgress(6, liveState, { dbOverride: fakeDb });
+  assert.equal(r1.snapshotTaken, false);
+  assert.equal(r1.count, 6);
+  const r2 = await idbRecordAutoSnapshotProgress(3, liveState, { dbOverride: fakeDb });
+  assert.equal(r2.snapshotTaken, false);
+  assert.equal(r2.count, 9);
+  assert.equal((await idbListAutoSnapshots("default", fakeDb)).length, 0);
+
+  // 10th real change triggers snapshot #1 and resets counter to 0
+  const snap1State = structuredClone(liveState);
+  snap1State.periods[0].items[0].name = "Renta v1";
+  const r3 = await idbRecordAutoSnapshotProgress(1, snap1State, { dbOverride: fakeDb });
+  assert.equal(r3.snapshotTaken, true);
+  assert.equal(r3.count, 0);
+  assert.equal(await idbGetAutoSnapshotCounter("default", fakeDb), 0);
+  assert.equal(r3.entry.changeCount, 10);
+  assert.equal(r3.entry.periodCount, 1);
+  assert.equal(r3.entry.itemCount, 1);
+
+  // Create 11 more snapshots (12 total) -> only newest 10 kept, oldest 2 evicted from BOTH index and snapshots store
+  const baseTs = Date.now() + 10000;
+  for (let i = 2; i <= 12; i++) {
+    const s = structuredClone(liveState);
+    s.periods[0].items[0].name = `Renta v${i}`;
+    const res = await idbCreateAutoSnapshot(s, {
+      budgetId: "default",
+      reason: i === 12 ? "manual" : "auto_local",
+      changeCount: 10,
+      savedAt: baseTs + i * 1000,
+      dbOverride: fakeDb
+    });
+    assert.equal(res.ok, true);
+  }
+
+  const listed = await idbListAutoSnapshots("default", fakeDb);
+  assert.equal(listed.length, 10);
+  assert.equal(listed[0].reason, "manual");
+  // Live mirror row + 10 rolling auto snapshots = 11 total keys in snapshots store
+  assert.equal(fakeDb._stores.snapshots.size, 11);
+
+  // Live mirror must remain untouched
+  const stillLive = await idbLoadSnapshot("default", fakeDb);
+  assert.equal(stillLive.periods[0].items[0].name, "Renta");
+
+  // Oldest auto-snapshot (#1) was evicted and cannot be loaded
+  assert.equal(await idbLoadAutoSnapshot(r3.entry.id, fakeDb), null);
+
+  // Newest snapshot loads accurately
+  const newestLoaded = await idbLoadAutoSnapshot(listed[0].id, fakeDb);
+  assert.equal(newestLoaded.periods[0].items[0].name, "Renta v12");
+
+  // Deleting one snapshot removes it from both index and snapshots store
+  assert.equal(await idbDeleteAutoSnapshot(listed[0].id, "default", fakeDb), true);
+  assert.equal((await idbListAutoSnapshots("default", fakeDb)).length, 9);
+  assert.equal(fakeDb._stores.snapshots.size, 10);
+});
+
+test("Stage 3.5: sync-adapter reports remoteApplied separately and app.js keeps safe snapshot rendering + no cache/storage key changes", () => {
+  const adapterSrc = fs.readFileSync("./sync-adapter.js", "utf8");
+  assert.ok(adapterSrc.includes("remoteApplied"));
+
+  const configSrc = fs.readFileSync("./config.js", "utf8");
+  assert.ok(configSrc.includes('STORAGE_KEY = "noxflow_v7_state"'));
+
+  const appSrc = fs.readFileSync("./app.js", "utf8");
+  assert.ok(appSrc.includes("idbRecordAutoSnapshotProgress"));
+  assert.ok(appSrc.includes("before_cloud_replace"));
+  assert.ok(appSrc.includes("before_restore"));
+  assert.equal(/syncSnapshotsList[\s\S]{0,200}innerHTML/.test(appSrc), false);
+
+  const htmlSrc = fs.readFileSync("./index.html", "utf8");
+  assert.ok(htmlSrc.includes("syncSnapshotsPanel"));
+  assert.ok(htmlSrc.includes("syncSnapshotsList"));
+  assert.ok(htmlSrc.includes("btnSyncSnapCreate"));
+});

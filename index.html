@@ -1106,6 +1106,15 @@
         <button type="button" class="btn-secondary" style="color:var(--red); width:100%;" id="btnSyncSignOut" data-action="sync-signout">Cerrar sesión</button>
       </div>
 
+      <div id="syncSnapshotsPanel" class="set-group" style="gap:8px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <div id="syncSnapTitle" class="set-group-title" style="margin:0;">Respaldos locales automáticos</div>
+          <button type="button" class="btn-secondary sync-now-btn" id="btnSyncSnapCreate" data-action="sync-snap-create">Crear respaldo</button>
+        </div>
+        <div id="syncSnapMeta" class="hint-txt">0/10 · Próximo respaldo en 10 cambios</div>
+        <div id="syncSnapshotsList" class="sync-snap-list" aria-live="polite"></div>
+      </div>
+
       <div id="syncFeedbackMsg" class="hint-txt hidden" role="status" aria-live="polite" style="text-align:center;"></div>
     </div>
   </div>

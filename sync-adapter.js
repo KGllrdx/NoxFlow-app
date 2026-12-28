@@ -10,7 +10,7 @@
  * - Falls back cleanly to 100% local-only mode with zero errors when unconfigured or signed out.
  * - Orchestrates push -> pull -> merge using sync-engine.js and IndexedDB outbox.
  * - Never touches localStorage["noxflow_v7_state"] or Cache Storage "noxbudget-v13-pwa-4".
- * - Exposes Stage 3.5 post-merge change counter hook (AUTO_SNAPSHOT_THRESHOLD = 20, max 10 rolling).
+ * - Exposes Stage 3.5 post-merge change counter hook (AUTO_SNAPSHOT_THRESHOLD = 10, max 10 rolling).
  */
 
 import { flattenStateToEntities } from "./sync-schema.js";
@@ -30,7 +30,7 @@ import {
   idbClearSyncedOutbox
 } from "./storage-idb.js";
 
-export const SYNC_AUTO_SNAPSHOT_THRESHOLD = 20;
+export const SYNC_AUTO_SNAPSHOT_THRESHOLD = 10;
 export const SYNC_AUTO_SNAPSHOT_MAX_KEEP = 10;
 
 const PUSH_CHUNK_SIZE = 100;
@@ -624,9 +624,9 @@ export function createSyncAdapter({
 
   /**
    * Stage 3.5 hook: increments the real-change counter after every clean merge/sync
-   * and fires `onPostMerge` so Stage 3.5 can rotate rolling IndexedDB snapshots every 20 changes.
+   * and fires `onPostMerge` so Stage 3.5 can rotate rolling IndexedDB snapshots every 10 changes.
    */
-  async function recordPostMergeChanges(budgetId, appliedChanges, mergedState) {
+  async function recordPostMergeChanges(budgetId, appliedChanges, mergedState, extraMeta = {}) {
     if (!appliedChanges || appliedChanges <= 0) return 0;
     const key = `${META_SNAP_COUNTER_PREFIX}${budgetId}`;
     const prev = Number(await idbGetMeta(key, dbOverride)) || 0;
@@ -637,6 +637,9 @@ export function createSyncAdapter({
         await onPostMerge({
           budgetId,
           appliedChanges,
+          remoteApplied: Math.max(0, Math.round(Number(extraMeta.remoteApplied) || 0)),
+          pushed: Math.max(0, Math.round(Number(extraMeta.pushed) || 0)),
+          source: String(extraMeta.source || "sync"),
           changesSinceAutoSnapshot: nextCount,
           threshold: SYNC_AUTO_SNAPSHOT_THRESHOLD,
           maxSnapshots: SYNC_AUTO_SNAPSHOT_MAX_KEEP,
@@ -705,7 +708,11 @@ export function createSyncAdapter({
         await idbSetMeta(`${META_LAST_SYNC_PREFIX}${bid}`, Date.now(), dbOverride);
         isSyncing = false;
         await emitStatus(bid);
-        await recordPostMergeChanges(bid, localRows.length, localState);
+        await recordPostMergeChanges(bid, localRows.length, localState, {
+          source: "upload_local",
+          pushed: pushRes.pushed,
+          remoteApplied: 0
+        });
         return { ok: true, strategy, nextState: localState, pushed: pushRes.pushed, pulled: 0 };
       }
 
@@ -728,7 +735,11 @@ export function createSyncAdapter({
         await idbSetMeta(`${META_LAST_SYNC_PREFIX}${bid}`, Date.now(), dbOverride);
         isSyncing = false;
         await emitStatus(bid);
-        await recordPostMergeChanges(bid, pullRes.rows.length, nextState);
+        await recordPostMergeChanges(bid, pullRes.rows.length, nextState, {
+          source: "use_cloud",
+          pushed: 0,
+          remoteApplied: pullRes.rows.length
+        });
         return { ok: true, strategy, nextState, pushed: 0, pulled: pullRes.rows.length };
       }
 
@@ -776,7 +787,11 @@ export function createSyncAdapter({
       isSyncing = false;
       await emitStatus(bid);
       const appliedChanges = (stats.remoteApplied || 0) + pushed;
-      await recordPostMergeChanges(bid, appliedChanges, mergedState);
+      await recordPostMergeChanges(bid, appliedChanges, mergedState, {
+        source: "merge",
+        pushed,
+        remoteApplied: stats.remoteApplied || 0
+      });
       return { ok: true, strategy: "merge", nextState: mergedState, pushed, pulled: pullRes.rows.length, stats };
     } catch (_) {
       lastError = "Network error";
@@ -845,7 +860,11 @@ export function createSyncAdapter({
         await idbSetMeta(`${META_LAST_SYNC_PREFIX}${bid}`, Date.now(), dbOverride);
 
         const appliedChanges = pushed + (stats.remoteApplied || 0);
-        await recordPostMergeChanges(bid, appliedChanges, nextState);
+        await recordPostMergeChanges(bid, appliedChanges, nextState, {
+          source: "sync_now",
+          pushed,
+          remoteApplied: stats.remoteApplied || 0
+        });
 
         return {
           ok: true,

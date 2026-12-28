@@ -81,7 +81,19 @@ import {
   collectPeriodTombstones,
   ensureStateSyncMeta
 } from "./sync-schema.js";
-import { DEFAULT_BUDGET_ID, mirrorStateToIndexedDb, idbEnqueueOutboxOps } from "./storage-idb.js";
+import {
+  DEFAULT_BUDGET_ID,
+  AUTO_SNAPSHOT_THRESHOLD,
+  AUTO_SNAPSHOT_MAX_KEEP,
+  mirrorStateToIndexedDb,
+  idbEnqueueOutboxOps,
+  idbCreateAutoSnapshot,
+  idbListAutoSnapshots,
+  idbLoadAutoSnapshot,
+  idbGetAutoSnapshotCounter,
+  idbSetAutoSnapshotCounter,
+  idbRecordAutoSnapshotProgress
+} from "./storage-idb.js";
 import { diffStatesToOutboxOps } from "./sync-engine.js";
 import { createSyncAdapter, resolveSyncStatus } from "./sync-adapter.js";
 
@@ -2073,6 +2085,164 @@ function initApp() {
   let syncFeedbackIsError = false;
   let syncOtpSent = false;
   let lastPostMergeHookPayload = null;
+  let autoSnapshotQueue = Promise.resolve();
+  let autoSnapshotList = [];
+  let autoSnapshotCounter = 0;
+  let pendingRestoreSnapId = "";
+
+  function queueAutoSnapshotTask(taskFn) {
+    autoSnapshotQueue = autoSnapshotQueue
+      .then(() => taskFn())
+      .catch(() => null);
+    return autoSnapshotQueue;
+  }
+
+  function formatSnapshotReason(reason, isEn) {
+    switch (reason) {
+      case "manual":
+        return isEn ? "Manual backup" : "Respaldo manual";
+      case "auto_sync":
+        return isEn ? "Auto (sync)" : "Auto (sincronización)";
+      case "before_restore":
+        return isEn ? "Before restore" : "Antes de restaurar";
+      case "before_cloud_replace":
+        return isEn ? "Before cloud replace" : "Antes de usar nube";
+      default:
+        return isEn ? "Auto (local)" : "Auto (local)";
+    }
+  }
+
+  function renderAutoSnapshotsPanel() {
+    const isEn = state.lang === "en";
+    setTxt("syncSnapTitle", isEn ? "Automatic local backups" : "Respaldos locales automáticos");
+    const btnCreate = document.getElementById("btnSyncSnapCreate");
+    if (btnCreate) {
+      btnCreate.textContent = isEn ? "Back up now" : "Crear respaldo";
+    }
+    const remaining = Math.max(0, AUTO_SNAPSHOT_THRESHOLD - autoSnapshotCounter);
+    const metaText = isEn
+      ? `${autoSnapshotList.length}/${AUTO_SNAPSHOT_MAX_KEEP} saved · Next auto backup in ${remaining} change(s)`
+      : `${autoSnapshotList.length}/${AUTO_SNAPSHOT_MAX_KEEP} guardados · Próximo respaldo en ${remaining} cambio(s)`;
+    setTxt("syncSnapMeta", metaText);
+
+    const listEl = document.getElementById("syncSnapshotsList");
+    if (!listEl) return;
+    while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+
+    if (autoSnapshotList.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sync-snap-empty";
+      empty.textContent = isEn
+        ? `No local backups yet. One is saved automatically every ${AUTO_SNAPSHOT_THRESHOLD} real changes (up to ${AUTO_SNAPSHOT_MAX_KEEP}).`
+        : `Aún no hay respaldos. Se crea uno automáticamente cada ${AUTO_SNAPSHOT_THRESHOLD} cambios reales (hasta ${AUTO_SNAPSHOT_MAX_KEEP}).`;
+      listEl.appendChild(empty);
+      return;
+    }
+
+    autoSnapshotList.forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "sync-snap-row";
+      row.setAttribute("data-snap-id", entry.id);
+
+      const info = document.createElement("div");
+      info.className = "sync-snap-info";
+
+      const dt = document.createElement("div");
+      dt.className = "sync-snap-date";
+      dt.textContent = new Date(entry.savedAt).toLocaleString(isEn ? "en-US" : "es-MX", {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+
+      const sub = document.createElement("div");
+      sub.className = "sync-snap-sub";
+      const reasonLbl = formatSnapshotReason(entry.reason, isEn);
+      const countLbl = isEn
+        ? `${entry.periodCount || 0} period(s) · ${entry.itemCount || 0} item(s)`
+        : `${entry.periodCount || 0} periodo(s) · ${entry.itemCount || 0} concepto(s)`;
+      sub.textContent = `${reasonLbl} · ${countLbl}`;
+
+      info.appendChild(dt);
+      info.appendChild(sub);
+
+      const actions = document.createElement("div");
+      actions.className = "sync-snap-actions";
+
+      if (pendingRestoreSnapId === entry.id) {
+        const confirmBtn = document.createElement("button");
+        confirmBtn.type = "button";
+        confirmBtn.className = "btn-secondary sync-snap-btn is-danger";
+        confirmBtn.setAttribute("data-action", "sync-snap-confirm-restore");
+        confirmBtn.setAttribute("data-snap-id", entry.id);
+        confirmBtn.setAttribute("aria-label", isEn ? "Confirm restore backup" : "Confirmar restauración");
+        confirmBtn.textContent = isEn ? "Confirm" : "Confirmar";
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-secondary sync-snap-btn";
+        cancelBtn.setAttribute("data-action", "sync-snap-cancel-restore");
+        cancelBtn.setAttribute("aria-label", isEn ? "Cancel restore" : "Cancelar restauración");
+        cancelBtn.textContent = isEn ? "Cancel" : "Cancelar";
+
+        actions.appendChild(confirmBtn);
+        actions.appendChild(cancelBtn);
+      } else {
+        const restoreBtn = document.createElement("button");
+        restoreBtn.type = "button";
+        restoreBtn.className = "btn-secondary sync-snap-btn";
+        restoreBtn.setAttribute("data-action", "sync-snap-arm-restore");
+        restoreBtn.setAttribute("data-snap-id", entry.id);
+        restoreBtn.setAttribute("aria-label", isEn ? `Restore backup from ${dt.textContent}` : `Restaurar respaldo del ${dt.textContent}`);
+        restoreBtn.textContent = isEn ? "Restore" : "Restaurar";
+        actions.appendChild(restoreBtn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
+  }
+
+  async function refreshAutoSnapshotsUi() {
+    try {
+      const [list, count] = await Promise.all([
+        idbListAutoSnapshots(DEFAULT_BUDGET_ID),
+        idbGetAutoSnapshotCounter(DEFAULT_BUDGET_ID)
+      ]);
+      autoSnapshotList = Array.isArray(list) ? list : [];
+      autoSnapshotCounter = Math.max(0, Number(count) || 0);
+      const modal = document.getElementById("cloudSyncModal");
+      if (modal && modal.classList.contains("open")) {
+        renderAutoSnapshotsPanel();
+      }
+    } catch (_) {}
+  }
+
+  function applyRestoredSnapshotState(restored) {
+    if (!restored || typeof restored !== "object") return false;
+    const prevLang = state.lang;
+    const prevTheme = state.theme;
+    const prevDevice = state.deviceId;
+    const cloned = cloneStateSnapshot(restored);
+    if (!cloned) return false;
+    state = cloned;
+    state.lang = prevLang;
+    state.theme = prevTheme;
+    if (prevDevice) state.deviceId = prevDevice;
+    ensureStateSyncMeta(state, state.deviceId || "local");
+    syncPeriodsOrder();
+    syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      window.localStorage.setItem("noxflow_theme", normalizeThemeId(state.theme));
+    } catch (_) {}
+    lastOutboxSnapshot = cloneStateSnapshot(state);
+    mirrorStateToIndexedDb(state, { deviceId: state.deviceId }).catch(() => {});
+    renderAll();
+    return true;
+  }
 
   const syncAdapter = createSyncAdapter({
     onStatusChange: (info) => {
@@ -2085,8 +2255,20 @@ function initApp() {
       }
     },
     onPostMerge: (payload) => {
-      // Stage 3.5 hook: rolling IndexedDB auto-snapshots every 20 real changes (keep last 10).
+      // Stage 3.5: count only remoteApplied changes so local saves already counted in save() are never double-counted.
       lastPostMergeHookPayload = payload;
+      const remoteCount = Number(payload && payload.remoteApplied) || 0;
+      if (remoteCount > 0 && payload && payload.mergedState && payload.source !== "use_cloud") {
+        queueAutoSnapshotTask(async () => {
+          await idbRecordAutoSnapshotProgress(remoteCount, payload.mergedState, {
+            budgetId: payload.budgetId || DEFAULT_BUDGET_ID,
+            reason: "auto_sync",
+            threshold: AUTO_SNAPSHOT_THRESHOLD,
+            maxKeep: AUTO_SNAPSHOT_MAX_KEEP
+          });
+          await refreshAutoSnapshotsUi();
+        });
+      }
     }
   });
 
@@ -2187,6 +2369,7 @@ function initApp() {
     setTxt("syncAccountLbl", isEn ? "Connected account" : "Cuenta conectada");
     setTxt("btnSyncSignOut", isEn ? "Sign out" : "Cerrar sesión");
     setTxt("syncUserEmail", cloudSyncInfo.userEmail || "");
+    renderAutoSnapshotsPanel();
     setSyncFeedback(syncFeedbackText, syncFeedbackIsError);
   }
 
@@ -2319,6 +2502,15 @@ function initApp() {
             idbEnqueueOutboxOps(ops, { budgetId: DEFAULT_BUDGET_ID })
               .then(() => syncAdapter.emitStatus(DEFAULT_BUDGET_ID))
               .catch(() => {});
+            queueAutoSnapshotTask(async () => {
+              await idbRecordAutoSnapshotProgress(ops.length, nextSnap, {
+                budgetId: DEFAULT_BUDGET_ID,
+                reason: "auto_local",
+                threshold: AUTO_SNAPSHOT_THRESHOLD,
+                maxKeep: AUTO_SNAPSHOT_MAX_KEEP
+              });
+              await refreshAutoSnapshotsUi();
+            });
           }
         }
         if (nextSnap) lastOutboxSnapshot = nextSnap;
@@ -5683,6 +5875,7 @@ function initApp() {
     } else if (act === "cloud-ping") {
       save(true);
       closeAllModals();
+      pendingRestoreSnapId = "";
       setSyncFeedback("", false);
       renderCloudSyncModal();
       const syncMod = document.getElementById("cloudSyncModal");
@@ -5690,6 +5883,60 @@ function initApp() {
       syncBudgetFabVisibility();
       syncFloatingMenuVisibility();
       syncAdapter.emitStatus(DEFAULT_BUDGET_ID).catch(() => {});
+      refreshAutoSnapshotsUi().catch(() => {});
+    } else if (act === "sync-snap-create") {
+      save(true);
+      const isEn = state.lang === "en";
+      queueAutoSnapshotTask(async () => {
+        const res = await idbCreateAutoSnapshot(state, {
+          budgetId: DEFAULT_BUDGET_ID,
+          reason: "manual",
+          changeCount: autoSnapshotCounter,
+          maxKeep: AUTO_SNAPSHOT_MAX_KEEP
+        });
+        if (res.ok) {
+          await idbSetAutoSnapshotCounter(0, DEFAULT_BUDGET_ID);
+          await refreshAutoSnapshotsUi();
+          setSyncFeedback(isEn ? "Local backup created." : "Respaldo local creado.", false);
+          showToast(isEn ? "Local backup saved" : "Respaldo local guardado");
+        } else {
+          setSyncFeedback(isEn ? "Could not save local backup." : "No se pudo guardar el respaldo local.", true);
+        }
+      });
+    } else if (act === "sync-snap-arm-restore") {
+      pendingRestoreSnapId = btn.getAttribute("data-snap-id") || "";
+      renderAutoSnapshotsPanel();
+    } else if (act === "sync-snap-cancel-restore") {
+      pendingRestoreSnapId = "";
+      renderAutoSnapshotsPanel();
+    } else if (act === "sync-snap-confirm-restore") {
+      const snapId = btn.getAttribute("data-snap-id") || "";
+      const isEn = state.lang === "en";
+      pendingRestoreSnapId = "";
+      queueAutoSnapshotTask(async () => {
+        const targetState = await idbLoadAutoSnapshot(snapId);
+        if (!targetState) {
+          setSyncFeedback(isEn ? "Backup not found." : "No se encontró el respaldo.", true);
+          await refreshAutoSnapshotsUi();
+          return;
+        }
+        await idbCreateAutoSnapshot(state, {
+          budgetId: DEFAULT_BUDGET_ID,
+          reason: "before_restore",
+          changeCount: autoSnapshotCounter,
+          maxKeep: AUTO_SNAPSHOT_MAX_KEEP
+        });
+        const ok = applyRestoredSnapshotState(targetState);
+        if (ok) {
+          await idbSetAutoSnapshotCounter(0, DEFAULT_BUDGET_ID);
+          await refreshAutoSnapshotsUi();
+          setSyncFeedback(isEn ? "Backup restored. Previous state saved." : "Respaldo restaurado. Estado previo guardado.", false);
+          showToast(isEn ? "Backup restored" : "Respaldo restaurado");
+        } else {
+          setSyncFeedback(isEn ? "Could not restore backup." : "No se pudo restaurar el respaldo.", true);
+          await refreshAutoSnapshotsUi();
+        }
+      });
     } else if (act === "sync-now") {
       runCloudSyncNow(true).catch(() => {});
     } else if (act === "sync-signin") {
@@ -5757,16 +6004,29 @@ function initApp() {
       const strategy = btn.getAttribute("data-strategy") === "use_cloud" ? "use_cloud" : "merge";
       const isEn = state.lang === "en";
       setSyncFeedback(isEn ? "Syncing..." : "Sincronizando...", false);
-      syncAdapter.executeInitialLink(strategy, { localState: state, budgetId: DEFAULT_BUDGET_ID }).then((res) => {
+      const runLink = async () => {
+        if (strategy === "use_cloud") {
+          await queueAutoSnapshotTask(async () => {
+            await idbCreateAutoSnapshot(state, {
+              budgetId: DEFAULT_BUDGET_ID,
+              reason: "before_cloud_replace",
+              changeCount: autoSnapshotCounter,
+              maxKeep: AUTO_SNAPSHOT_MAX_KEEP
+            });
+          });
+        }
+        const res = await syncAdapter.executeInitialLink(strategy, { localState: state, budgetId: DEFAULT_BUDGET_ID });
         if (!res.ok) {
           setSyncFeedback(res.error || (isEn ? "Sync failed" : "Error al sincronizar"), true);
           return;
         }
         awaitingFirstLinkChoice = false;
         if (res.nextState) applyMergedStateFromCloud(res.nextState);
+        await refreshAutoSnapshotsUi();
         setSyncFeedback(isEn ? "Device linked and synced." : "Dispositivo vinculado y sincronizado.", false);
         renderCloudSyncModal();
-      });
+      };
+      runLink().catch(() => {});
     } else if (act === "sync-link-export") {
       triggerDownload("NoxBudget_Respaldo_" + getLocalTodayISO() + ".json", JSON.stringify(state, null, 2), "application/json");
       setSyncFeedback(state.lang === "en" ? "Local JSON exported. Now choose an option above." : "Respaldo JSON exportado. Ahora elige una opción arriba.", false);
@@ -7507,11 +7767,16 @@ function initApp() {
       handlePostAuthLinkCheck().catch(() => {});
     }
   }).catch(() => {});
+  refreshAutoSnapshotsUi().catch(() => {});
   // Stage 3.5 integration point (read-only snapshot counter accessor)
   if (typeof window !== "undefined") {
     window.__NOX_SYNC_STATUS__ = () => ({
       ...cloudSyncInfo,
-      lastPostMergeHookPayload
+      lastPostMergeHookPayload,
+      autoSnapshotCount: autoSnapshotList.length,
+      autoSnapshotChanges: autoSnapshotCounter,
+      autoSnapshotThreshold: AUTO_SNAPSHOT_THRESHOLD,
+      autoSnapshotMaxKeep: AUTO_SNAPSHOT_MAX_KEEP
     });
   }
 }
