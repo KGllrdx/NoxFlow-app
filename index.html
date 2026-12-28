@@ -149,11 +149,12 @@
           </div>
         </div>
 
-        <button type="button" id="cloudStatusBtn" class="cloud-btn saved" data-action="cloud-ping" title="Guardado local" aria-label="Guardado local">
+        <button type="button" id="cloudStatusBtn" class="cloud-btn saved" data-action="cloud-ping" title="Solo local" aria-label="Solo local">
           <svg id="cloudIconSvg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
             <polyline points="9 13 11.5 15.5 16 11"/>
           </svg>
+          <span id="cloudStatusDot" class="cloud-status-dot hidden" aria-hidden="true"></span>
         </button>
       </header>
 
@@ -1051,6 +1052,61 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CLOUD SYNC & ACCOUNT (STAGE 3) -->
+  <div id="cloudSyncModal" class="modal-bg">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="syncModTitle" class="sec-title" style="font-size:17px;">Sincronización en la Nube</div>
+        <button type="button" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar sincronización">✕</button>
+      </div>
+
+      <div class="set-group" style="gap:6px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <div id="syncStatusBadge" class="sync-status-text">Solo local</div>
+          <button type="button" class="btn-secondary sync-now-btn" id="btnSyncNow" data-action="sync-now">Sincronizar ahora</button>
+        </div>
+        <div id="syncStatusMeta" class="hint-txt">Tus datos se guardan localmente en este dispositivo.</div>
+      </div>
+
+      <div id="syncUnconfiguredPanel" class="set-group hidden">
+        <div id="syncUnconfiguredTxt" class="hint-txt">La sincronización en la nube aún no está configurada en este entorno. Puedes seguir usando NoxBudget 100% en modo solo local sin límites.</div>
+      </div>
+
+      <div id="syncAuthPanel" class="set-group hidden" style="gap:10px;">
+        <div id="syncAuthTitle" class="set-group-title">Conectar cuenta (opcional)</div>
+        <input type="email" id="syncEmailInp" class="input" style="background:var(--bg-card);" placeholder="correo@ejemplo.com" autocomplete="email" aria-label="Correo electrónico" />
+        <input type="password" id="syncPassInp" class="input" style="background:var(--bg-card);" placeholder="Contraseña (opcional si usas código)" autocomplete="current-password" aria-label="Contraseña" />
+        <div class="grid-2">
+          <button type="button" class="btn-primary" id="btnSyncSignIn" data-action="sync-signin">Entrar</button>
+          <button type="button" class="btn-secondary" id="btnSyncSignUp" data-action="sync-signup">Crear cuenta</button>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px; border-top:1px dashed var(--border); padding-top:8px;">
+          <button type="button" class="btn-secondary" style="width:100%;" id="btnSyncSendOtp" data-action="sync-send-otp">Enviar enlace mágico / código por correo</button>
+          <div id="syncOtpRow" class="hidden" style="display:flex; gap:8px;">
+            <input type="text" id="syncOtpInp" class="input" style="background:var(--bg-card);" inputmode="numeric" placeholder="Código de 6 dígitos" autocomplete="one-time-code" aria-label="Código de verificación" />
+            <button type="button" class="btn-primary" id="btnSyncVerifyOtp" data-action="sync-verify-otp">Verificar</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="syncFirstLinkPanel" class="set-group hidden" style="gap:8px;">
+        <div id="syncFirstLinkTitle" class="set-group-title">Ya existen datos en la nube</div>
+        <div id="syncFirstLinkDesc" class="hint-txt">Elige cómo vincular este dispositivo antes de sincronizar:</div>
+        <button type="button" class="btn-primary" style="width:100%;" id="btnSyncLinkMerge" data-action="sync-link-choice" data-strategy="merge">Combinar ambos (recomendado)</button>
+        <button type="button" class="btn-secondary" style="width:100%;" id="btnSyncLinkCloud" data-action="sync-link-choice" data-strategy="use_cloud">Usar datos de la nube</button>
+        <button type="button" class="btn-secondary" style="width:100%;" id="btnSyncLinkExport" data-action="sync-link-export">Exportar JSON local primero</button>
+      </div>
+
+      <div id="syncAccountPanel" class="set-group hidden" style="gap:8px;">
+        <div id="syncAccountLbl" class="set-group-title">Cuenta conectada</div>
+        <div id="syncUserEmail" style="font-size:13px; font-weight:700; word-break:break-word;"></div>
+        <button type="button" class="btn-secondary" style="color:var(--red); width:100%;" id="btnSyncSignOut" data-action="sync-signout">Cerrar sesión</button>
+      </div>
+
+      <div id="syncFeedbackMsg" class="hint-txt hidden" role="status" aria-live="polite" style="text-align:center;"></div>
     </div>
   </div>
 

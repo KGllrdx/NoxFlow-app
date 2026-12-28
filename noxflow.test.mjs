@@ -60,9 +60,56 @@ import {
   normalizePeriodObj,
   normalizeEarnerObj,
   normalizeItemObj,
+  normalizePinnedMonthlyObj,
   createBlankPeriod,
   defaultData,
 } from "./app.js";
+import {
+  SYNC_SCHEMA_VERSION,
+  DEVICE_ID_STORAGE_KEY,
+  genEntityId,
+  getOrCreateDeviceId,
+  createSyncMeta,
+  normalizeSyncMeta,
+  isActiveEntity,
+  touchEntity,
+  buildTombstone,
+  upsertTombstone,
+  collectPeriodTombstones,
+  compactTombstones,
+  ensureStateSyncMeta,
+  DERIVED_FIELDS,
+  stripDerivedForSync,
+  flattenStateToEntities
+} from "./sync-schema.js";
+import {
+  isIndexedDbAvailable,
+  openNoxDb,
+  mirrorStateToIndexedDb,
+  idbEnqueueOutboxOps,
+  idbAckOutboxOps,
+  idbClearSyncedOutbox,
+  idbGetOutboxCount
+} from "./storage-idb.js";
+import {
+  stableSerialize,
+  isDerivedEntityRow,
+  compareEntityVersions,
+  diffStatesToOutboxOps,
+  coalesceOutboxOps,
+  mergeEntityRows,
+  reconstructStateFromEntityRows,
+  mergeStates
+} from "./sync-engine.js";
+import {
+  SYNC_AUTO_SNAPSHOT_THRESHOLD,
+  SYNC_AUTO_SNAPSHOT_MAX_KEEP,
+  readSupabaseConfig,
+  resolveSyncStatus,
+  opToRemoteRow,
+  remoteRowToEntityRow,
+  createSyncAdapter
+} from "./sync-adapter.js";
 
 test("Local date helpers avoid UTC off-by-one shifts", () => {
   // 23:55 local time on Dec 9, 2026 (in UTC-8 this would be 2026-12-10T07:55:00Z in ISO!)
@@ -1920,5 +1967,946 @@ test("num parses comma-decimal, mixed separators, strict thousands, and purchase
   assert.equal(item.real, "40.00");
 });
 
+test("Stage 1 sync-schema generates unique IDs, stable deviceId, and normalizes metadata", () => {
+  const idA = genEntityId("i");
+  const idB = genEntityId("i");
+  assert.ok(idA.startsWith("i_"));
+  assert.notEqual(idA, idB);
+
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => { store.set(k, String(v)); }
+  };
+  const d1 = getOrCreateDeviceId(mockStorage);
+  const d2 = getOrCreateDeviceId(mockStorage);
+  assert.ok(d1.startsWith("dev_"));
+  assert.equal(d1, d2);
+  assert.equal(store.get(DEVICE_ID_STORAGE_KEY), d1);
+
+  const legacyMeta = normalizeSyncMeta({});
+  assert.deepEqual(legacyMeta, {
+    updatedAt: 0,
+    updatedBy: "legacy",
+    deletedAt: null,
+    schemaVersion: SYNC_SCHEMA_VERSION
+  });
+  assert.equal(isActiveEntity(legacyMeta), true);
+
+  const ent = { id: "i_1", name: "Rent", ...legacyMeta };
+  touchEntity(ent, d1, 1735300000000);
+  assert.equal(ent.updatedAt, 1735300000000);
+  assert.equal(ent.updatedBy, d1);
+  assert.equal(ent.deletedAt, null);
+  assert.equal(ent.schemaVersion, SYNC_SCHEMA_VERSION);
+
+  assert.equal(isActiveEntity({ deletedAt: 1735300001000 }), false);
+  const freshMeta = createSyncMeta({ updatedAt: 500, updatedBy: "dev_x" });
+  assert.equal(freshMeta.updatedAt, 500);
+  assert.equal(freshMeta.updatedBy, "dev_x");
+  assert.equal(freshMeta.deletedAt, null);
+  assert.equal(freshMeta.schemaVersion, SYNC_SCHEMA_VERSION);
+});
+
+test("Stage 1 keeps legacy JSON backups compatible and moves inline deletedAt entities into tombstones", () => {
+  const legacyBackup = {
+    lang: "es",
+    defaultCountry: "US",
+    defaultCurrency: "USD",
+    pinnedMonthly: [
+      { pinId: "pin_1", cat: "fixed", name: "Internet", budgeted: "60", owner: "shared", pinDay: 15 },
+      { pinId: "pin_old", cat: "fixed", name: "Cable", budgeted: "40", owner: "shared", pinDay: 10, deletedAt: 1735300005000, updatedBy: "dev_a" }
+    ],
+    periods: [
+      {
+        id: "p_legacy_1",
+        date: "2026-12-15",
+        title: "Quincena Legacy",
+        earners: [
+          { id: "e_1", name: "Titular", payType: "salary", rate: "2000", active: true },
+          { id: "e_del", name: "Ex", payType: "salary", rate: "1000", active: true, deletedAt: 1735300002000, updatedBy: "dev_a" }
+        ],
+        extraIncomes: [
+          { id: "ex_1", label: "Bono", amount: "100", received: true },
+          { id: "ex_del", label: "Viejo", amount: "50", received: true, deletedAt: 1735300003000, updatedBy: "dev_a" }
+        ],
+        items: [
+          {
+            id: "i_1",
+            cat: "variable",
+            name: "Super",
+            budgeted: "200",
+            purchases: [
+              { id: "pu_1", note: "Compra A", amount: "45.50", date: "2026-12-15" },
+              { id: "pu_del", note: "Borrada", amount: "99.00", date: "2026-12-15", deletedAt: 1735300004000, updatedBy: "dev_a" }
+            ]
+          },
+          { id: "i_sav", cat: "savings", name: "Reserva", budgeted: "150", purchases: [{ id: "pu_s1", note: "Dep", amount: "100", kind: "deposit" }] },
+          { id: "i_del", cat: "fixed", name: "Cancelado", budgeted: "80", deletedAt: 1735300006000, updatedBy: "dev_b" }
+        ]
+      }
+    ]
+  };
+
+  const imported = normalizeImportedState(legacyBackup);
+  assert.ok(imported);
+  assert.equal(imported.schemaVersion, SYNC_SCHEMA_VERSION);
+  assert.equal(imported.periods.length, 1);
+
+  const per = imported.periods[0];
+  assert.equal(per.id, "p_legacy_1"); // legacy ID preserved
+  assert.equal(per.updatedBy, "legacy");
+  assert.equal(per.updatedAt, 0);
+  assert.equal(per.deletedAt, null);
+  assert.equal(per.earners.length, 1);
+  assert.equal(per.extraIncomes.length, 1);
+  assert.equal(per.items.length, 2);
+  assert.equal(per.items[0].purchases.length, 1);
+  assert.equal(per.items[0].real, "45.50");
+  assert.equal(imported.pinnedMonthly.length, 1);
+  assert.equal(imported.pinnedMonthly[0].schemaVersion, SYNC_SCHEMA_VERSION);
+  assert.equal(imported.tombstones.length, 5); // pin_old, e_del, ex_del, pu_del, i_del
+
+  // Ensure tax-engine also ignores raw tombstoned objects passed directly
+  const rawPeriodWithDeleted = {
+    date: "2026-12-15",
+    syncPayroll: true,
+    earners: [{ id: "e1", payType: "salary", rate: "1000", realIncome: "900", deletedAt: 123 }],
+    extraIncomes: [{ id: "x1", amount: "50", received: true, deletedAt: 123 }],
+    items: [
+      { id: "i1", cat: "variable", budgeted: "100", real: "50" },
+      { id: "i2", cat: "variable", budgeted: "300", real: "300", deletedAt: 123 }
+    ]
+  };
+  const totals = calcTotals(rawPeriodWithDeleted, "US");
+  assert.equal(totals.budgeted, 100);
+  assert.equal(totals.realSpent, 50);
+  assert.equal(totals.extraReceivedTotal, 0);
+  assert.equal(totals.realFundsBase, 0);
+
+  const savFlow = getSavingsItemFlow({
+    cat: "savings",
+    purchases: [
+      { id: "a", amount: "100", kind: "deposit" },
+      { id: "b", amount: "40", kind: "withdrawal", deletedAt: 555 }
+    ]
+  });
+  assert.equal(savFlow.net, 100);
+  assert.equal(savFlow.withdrawals, 0);
+});
+
+test("Stage 1 tombstones deduplicate, cascade on period delete, compact by age, and tag derived items", () => {
+  const list = [];
+  upsertTombstone(list, buildTombstone({ entityType: "item", id: "i_1", deletedAt: 1000, updatedBy: "dev_a" }));
+  upsertTombstone(list, buildTombstone({ entityType: "item", id: "i_1", deletedAt: 900, updatedBy: "dev_b" }));
+  upsertTombstone(list, buildTombstone({ entityType: "item", id: "i_1", deletedAt: 2000, updatedBy: "dev_c" }));
+  assert.equal(list.length, 1);
+  assert.equal(list[0].deletedAt, 2000);
+  assert.equal(list[0].updatedBy, "dev_c");
+
+  const per = createBlankPeriod("p_del", "2026-12-01", "Corte");
+  per.earners = [{ id: "e_1" }];
+  per.extraIncomes = [{ id: "ex_1" }];
+  per.items = [{ id: "i_1", purchases: [{ id: "pu_1" }] }];
+  const cascaded = collectPeriodTombstones(per, "dev_a", 5000);
+  assert.equal(cascaded.length, 5);
+  assert.deepEqual(
+    cascaded.map((t) => `${t.entityType}:${t.id}`).sort(),
+    ["earner:e_1", "extra:ex_1", "item:i_1", "period:p_del", "purchase:pu_1"]
+  );
+
+  const compacted = compactTombstones(
+    [
+      buildTombstone({ entityType: "item", id: "old", deletedAt: 1000 }),
+      buildTombstone({ entityType: "item", id: "new", deletedAt: 9900 })
+    ],
+    { maxAgeMs: 5000, nowTs: 10000 }
+  );
+  assert.deepEqual(compacted.map((t) => t.id), ["new"]);
+
+  // ensureStateSyncMeta is idempotent and never bumps updatedAt on legacy untouched rows
+  const rawState = defaultData();
+  rawState.periods = [{ id: "p_1", date: "2026-12-01", items: [{ id: "i_1", cat: "fixed", name: "Luz" }], earners: [], extraIncomes: [] }];
+  ensureStateSyncMeta(rawState, "dev_local");
+  assert.equal(rawState.deviceId, "dev_local");
+  assert.equal(rawState.periods[0].updatedAt, 0);
+  assert.equal(rawState.periods[0].updatedBy, "legacy");
+  assert.equal(rawState.periods[0].items[0].schemaVersion, SYNC_SCHEMA_VERSION);
+  assert.equal(normalizePinnedMonthlyObj({ pinId: "pm_1", name: "Agua", budgeted: "25", cat: "fixed", pinDay: 5 }).updatedBy, "legacy");
+
+  // Auto-carried debt items from syncCrossPeriodDebtsAndSavings are marked as derived
+  const carryPeriods = [
+    { id: "p_old", date: "2026-11-01", items: [{ id: "d1", cat: "debt", name: "Tarjeta", debtTotal: "1000", budgeted: "100", real: "100", purchases: [] }] },
+    { id: "p_new", date: "2026-12-01", items: [] }
+  ];
+  syncCrossPeriodDebtsAndSavings(carryPeriods);
+  assert.equal(carryPeriods[1].items.length, 1);
+  assert.equal(carryPeriods[1].items[0].updatedBy, "derived");
+  assert.equal(carryPeriods[1].items[0].updatedAt, 0);
+  assert.equal(carryPeriods[1].items[0].deletedAt, null);
+
+  // Service worker precaches sync-schema.js for unbundled GitHub Pages offline loads
+  const swCode = fs.readFileSync("./public/sw.js", "utf8");
+  assert.ok(swCode.includes("sync-schema.js"));
+});
+
+test("Stage 0: stripDerivedForSync & flattenStateToEntities strip derived fields and emit unique flat rows with tombstones", () => {
+  assert.ok(DERIVED_FIELDS.period.includes("projectedFunds"));
+  assert.ok(DERIVED_FIELDS.item.includes("debtPriorPaid"));
+
+  const strippedPeriod = stripDerivedForSync({
+    id: "p_1",
+    date: "2026-12-01",
+    title: "Dic",
+    projectedFunds: "1000",
+    realFunds: "900",
+    realFundsFromEarners: "800",
+    earners: [{ id: "e_1" }],
+    extraIncomes: [],
+    items: [{ id: "i_1" }]
+  }, "period");
+  assert.equal("projectedFunds" in strippedPeriod, false);
+  assert.equal("realFunds" in strippedPeriod, false);
+  assert.equal("realFundsFromEarners" in strippedPeriod, false);
+  assert.equal("earners" in strippedPeriod, false);
+  assert.equal("items" in strippedPeriod, false);
+  assert.equal(strippedPeriod.title, "Dic");
+
+  const strippedItemNoPurchases = stripDerivedForSync({
+    id: "i_1",
+    name: "Luz",
+    real: "55.00",
+    debtPriorPaid: "10.00",
+    debtRemaining: "40.00",
+    purchases: []
+  }, "item");
+  assert.equal("debtPriorPaid" in strippedItemNoPurchases, false);
+  assert.equal("debtRemaining" in strippedItemNoPurchases, false);
+  assert.equal("purchases" in strippedItemNoPurchases, false);
+  assert.equal(strippedItemNoPurchases.real, "55.00");
+
+  const strippedItemWithPurchases = stripDerivedForSync({
+    id: "i_2",
+    name: "Super",
+    real: "120.00",
+    purchases: [{ id: "pu_1", amount: "120" }]
+  }, "item");
+  assert.equal("real" in strippedItemWithPurchases, false);
+
+  const sampleState = defaultData();
+  sampleState.pinnedMonthly = [{ id: "pm_1", pinId: "pm_1", name: "Agua", updatedAt: 10, updatedBy: "dev_a", deletedAt: null, schemaVersion: 1 }];
+  sampleState.periods = [{
+    id: "p_1",
+    date: "2026-12-01",
+    projectedFunds: "999",
+    earners: [{ id: "e_1", name: "Ana" }],
+    extraIncomes: [{ id: "ex_1", title: "Bono", amount: "50" }],
+    items: [{
+      id: "i_1",
+      name: "Super",
+      real: "80",
+      debtPriorPaid: "0",
+      purchases: [{ id: "pu_1", title: "Pan", amount: "80" }]
+    }]
+  }];
+  sampleState.tombstones = [buildTombstone({ entityType: "purchase", id: "pu_old", periodId: "p_1", itemId: "i_1", updatedBy: "dev_a", deletedAt: 2000 })];
+
+  const rows = flattenStateToEntities(sampleState, "b_42");
+  const pks = rows.map((r) => r.pk);
+  assert.equal(new Set(pks).size, rows.length);
+  assert.ok(pks.includes("b_42:pinnedMonthly:pm_1"));
+  assert.ok(pks.includes("b_42:period:p_1"));
+  assert.ok(pks.includes("b_42:earner:e_1"));
+  assert.ok(pks.includes("b_42:extra:ex_1"));
+  assert.ok(pks.includes("b_42:item:i_1"));
+  assert.ok(pks.includes("b_42:purchase:pu_1"));
+  assert.ok(pks.includes("b_42:purchase:pu_old"));
+
+  const tbRow = rows.find((r) => r.pk === "b_42:purchase:pu_old");
+  assert.equal(tbRow.data, null);
+  assert.equal(tbRow.deletedAt, 2000);
+  const itemRow = rows.find((r) => r.pk === "b_42:item:i_1");
+  assert.equal("real" in itemRow.data, false);
+  assert.equal("debtPriorPaid" in itemRow.data, false);
+});
+
+test("Stage 0: storage-idb degrades gracefully in Node without IndexedDB", async () => {
+  assert.equal(isIndexedDbAvailable(null), false);
+  assert.equal(await openNoxDb(null), null);
+  const ok = await mirrorStateToIndexedDb(defaultData(), { deviceId: "dev_node" });
+  assert.equal(ok, false);
+});
+
+test("Stage 0: syncCrossPeriodDebtsAndSavings honors tombstones, tags isDerived, emits onReport, and sw.js precaches storage-idb.js", () => {
+  const debtPeriods = [
+    {
+      id: "p_old",
+      date: "2026-11-01",
+      items: [{
+        id: "d_src",
+        pinId: "pin_card",
+        debtId: "debt_card",
+        cat: "debt",
+        name: "Tarjeta",
+        debtTotal: "500",
+        budgeted: "100",
+        real: "100",
+        purchases: []
+      }]
+    },
+    {
+      id: "p_new",
+      date: "2026-12-01",
+      items: []
+    }
+  ];
+
+  // Without tombstone: carried forward with isDerived: true and reported in addedIds
+  let reportA = null;
+  syncCrossPeriodDebtsAndSavings(debtPeriods, { onReport: (r) => { reportA = r; } });
+  assert.equal(debtPeriods[1].items.length, 1);
+  assert.equal(debtPeriods[1].items[0].isDerived, true);
+  assert.equal(debtPeriods[1].items[0].updatedBy, "derived");
+  assert.equal(reportA.addedIds.length, 1);
+  assert.equal(reportA.addedIds[0], debtPeriods[1].items[0].id);
+
+  // When user edits a derived item via touchEntity, isDerived is cleared
+  touchEntity(debtPeriods[1].items[0], "dev_user", 123456);
+  assert.equal("isDerived" in debtPeriods[1].items[0], false);
+  assert.equal(debtPeriods[1].items[0].updatedBy, "dev_user");
+
+  // With tombstone matching debtId/pinId for target period: must NOT resurrect
+  const suppressedPeriods = [
+    {
+      id: "p_old",
+      date: "2026-11-01",
+      items: [{
+        id: "d_src",
+        pinId: "pin_card",
+        debtId: "debt_card",
+        cat: "debt",
+        name: "Tarjeta",
+        debtTotal: "500",
+        budgeted: "100",
+        real: "100",
+        purchases: []
+      }, {
+        id: "s_src",
+        pinId: "pin_sav",
+        cat: "savings",
+        name: "Emergencia",
+        budgeted: "200",
+        real: "200",
+        savingsKind: "deposit",
+        purchases: []
+      }]
+    },
+    {
+      id: "p_new",
+      date: "2026-12-01",
+      items: []
+    }
+  ];
+  const tbDebt = buildTombstone({
+    entityType: "item",
+    id: "i_deleted_in_new",
+    periodId: "p_new",
+    pinId: "pin_card",
+    debtId: "debt_card",
+    updatedBy: "dev_user",
+    deletedAt: 5000
+  });
+  const tbSav = buildTombstone({
+    entityType: "item",
+    id: "i_sav_deleted",
+    periodId: "p_new",
+    pinId: "pin_sav",
+    updatedBy: "dev_user",
+    deletedAt: 5000
+  });
+  let reportB = null;
+  syncCrossPeriodDebtsAndSavings(suppressedPeriods, {
+    tombstones: [tbDebt, tbSav],
+    onReport: (r) => { reportB = r; }
+  });
+  assert.equal(suppressedPeriods[1].items.length, 0);
+  assert.equal(reportB.addedIds.length, 0);
+
+  // Service worker precaches storage-idb.js and keeps cache version unchanged
+  const swCode = fs.readFileSync("./public/sw.js", "utf8");
+  assert.ok(swCode.includes("storage-idb.js"));
+  assert.ok(swCode.includes("noxbudget-v13-pwa-4"));
+});
+
+test("Stage 2: diffStatesToOutboxOps ignores derived churn, emits real upserts/deletes, and coalesceOutboxOps collapses duplicates", () => {
+  assert.equal(
+    stableSerialize({ b: 2, a: 1 }),
+    stableSerialize({ a: 1, b: 2 })
+  );
+
+  const prev = defaultData();
+  prev.periods = [{
+    id: "p_1",
+    date: "2026-12-01",
+    title: "Dic",
+    projectedFunds: "1000",
+    earners: [],
+    extraIncomes: [],
+    items: [
+      {
+        id: "i_1",
+        cat: "var",
+        name: "Super",
+        budgeted: "200",
+        real: "50",
+        updatedAt: 100,
+        updatedBy: "dev_a",
+        deletedAt: null,
+        schemaVersion: 1,
+        purchases: [{ id: "pu_1", title: "Pan", amount: "50", updatedAt: 100, updatedBy: "dev_a", deletedAt: null, schemaVersion: 1 }]
+      },
+      {
+        id: "i_derived",
+        cat: "debt",
+        name: "AutoDebt",
+        debtPriorPaid: "10",
+        debtRemaining: "90",
+        isDerived: true,
+        updatedAt: 0,
+        updatedBy: "derived",
+        deletedAt: null,
+        schemaVersion: 1,
+        purchases: []
+      }
+    ],
+    updatedAt: 100,
+    updatedBy: "dev_a",
+    deletedAt: null,
+    schemaVersion: 1
+  }];
+
+  // Only derived fields changed -> zero ops
+  const nextDerivedOnly = structuredClone(prev);
+  nextDerivedOnly.periods[0].projectedFunds = "1500";
+  nextDerivedOnly.periods[0].items[0].real = "999"; // stripped because purchases.length > 0
+  nextDerivedOnly.periods[0].items[1].debtPriorPaid = "50";
+  nextDerivedOnly.periods[0].items[1].debtRemaining = "50";
+  assert.equal(
+    diffStatesToOutboxOps(prev, nextDerivedOnly, { deviceId: "dev_a", nowTs: 200 }).length,
+    0
+  );
+
+  // Auto-synthesized derived item pruned without tombstone -> zero phantom delete ops
+  const nextPruned = structuredClone(prev);
+  nextPruned.periods[0].items = nextPruned.periods[0].items.filter((i) => i.id !== "i_derived");
+  assert.equal(
+    diffStatesToOutboxOps(prev, nextPruned, { deviceId: "dev_a", nowTs: 200 }).length,
+    0
+  );
+
+  // Real edit + user editing derived item + deleting purchase -> 3 ops (2 upserts + 1 delete)
+  const nextReal = structuredClone(prev);
+  nextReal.periods[0].items[0].name = "Supermercado";
+  touchEntity(nextReal.periods[0].items[0], "dev_a", 300);
+  nextReal.periods[0].items[1].budgeted = "75";
+  touchEntity(nextReal.periods[0].items[1], "dev_a", 310);
+  nextReal.periods[0].items[0].purchases = [];
+  nextReal.tombstones = [
+    buildTombstone({ entityType: "purchase", id: "pu_1", periodId: "p_1", itemId: "i_1", updatedBy: "dev_a", deletedAt: 320 })
+  ];
+  const ops = diffStatesToOutboxOps(prev, nextReal, { deviceId: "dev_a", nowTs: 350 });
+  assert.equal(ops.length, 3);
+  assert.equal(ops.filter((o) => o.op === "upsert").length, 2);
+  assert.equal(ops.filter((o) => o.op === "delete" && o.entityId === "pu_1").length, 1);
+  assert.equal(isDerivedEntityRow({ updatedBy: "derived", deletedAt: null, data: { name: "x" } }), true);
+
+  // Coalescing collapses repeated edits & lets tombstone win on timestamp tie
+  const { kept, replacedOpIds } = coalesceOutboxOps([
+    { opId: "op1", budgetId: "default", entityType: "item", entityId: "i_1", op: "upsert", updatedAt: 100, updatedBy: "dev_a", deletedAt: null, createdAt: 100 },
+    { opId: "op2", budgetId: "default", entityType: "item", entityId: "i_1", op: "upsert", updatedAt: 200, updatedBy: "dev_a", deletedAt: null, createdAt: 200 },
+    { opId: "op3", budgetId: "default", entityType: "item", entityId: "i_1", op: "delete", updatedAt: 200, updatedBy: "dev_a", deletedAt: 200, createdAt: 205 }
+  ]);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].opId, "op3");
+  assert.equal(kept[0].op, "delete");
+  assert.deepEqual(replacedOpIds.sort(), ["op1", "op2"]);
+});
+
+test("Stage 2: mergeStates resolves two-device offline conflicts with LWW, tombstones, cascade protection, and purchase real recompute", () => {
+  // Tie-break rules: higher timestamp wins; tie -> tombstone wins; tie both active -> higher updatedBy wins
+  assert.equal(
+    compareEntityVersions(
+      { updatedAt: 200, updatedBy: "dev_a", deletedAt: null },
+      { updatedAt: 100, updatedBy: "dev_z", deletedAt: null }
+    ),
+    1
+  );
+  assert.equal(
+    compareEntityVersions(
+      { updatedAt: 200, updatedBy: "dev_a", deletedAt: 200 },
+      { updatedAt: 200, updatedBy: "dev_z", deletedAt: null }
+    ),
+    1
+  );
+  assert.equal(
+    compareEntityVersions(
+      { updatedAt: 200, updatedBy: "dev_b", deletedAt: null },
+      { updatedAt: 200, updatedBy: "dev_a", deletedAt: null }
+    ),
+    1
+  );
+
+  // Device A edits item X, deletes item Z, deletes old period p_old
+  const deviceA = defaultData();
+  deviceA.lang = "es";
+  deviceA.theme = "dark";
+  deviceA.deviceId = "dev_a";
+  deviceA.periods = [{
+    id: "p_active",
+    date: "2026-12-01",
+    title: "Diciembre",
+    earners: [],
+    extraIncomes: [],
+    items: [{
+      id: "i_x",
+      cat: "var",
+      name: "Renta A (newer)",
+      budgeted: "1050",
+      real: "",
+      updatedAt: 5000,
+      updatedBy: "dev_a",
+      deletedAt: null,
+      schemaVersion: 1,
+      purchases: [
+        { id: "pu_1", title: "Pago 1", amount: "400", updatedAt: 5000, updatedBy: "dev_a", deletedAt: null, schemaVersion: 1 }
+      ]
+    }],
+    updatedAt: 1000,
+    updatedBy: "dev_a",
+    deletedAt: null,
+    schemaVersion: 1
+  }];
+  deviceA.tombstones = [
+    buildTombstone({ entityType: "item", id: "i_z", periodId: "p_active", updatedBy: "dev_a", deletedAt: 5000 }),
+    buildTombstone({ entityType: "period", id: "p_old", updatedBy: "dev_a", deletedAt: 5000 })
+  ];
+
+  // Device B has older edit on i_x, new item i_y, stale edit on deleted i_z, another purchase on i_x, and stale edit under deleted p_old
+  const deviceB = defaultData();
+  deviceB.lang = "en";
+  deviceB.theme = "light";
+  deviceB.deviceId = "dev_b";
+  deviceB.periods = [
+    {
+      id: "p_active",
+      date: "2026-12-01",
+      title: "Diciembre",
+      earners: [],
+      extraIncomes: [],
+      items: [
+        {
+          id: "i_x",
+          cat: "var",
+          name: "Renta B (older)",
+          budgeted: "1000",
+          real: "",
+          updatedAt: 4000,
+          updatedBy: "dev_b",
+          deletedAt: null,
+          schemaVersion: 1,
+          purchases: [
+            { id: "pu_2", title: "Pago 2", amount: "650", updatedAt: 4500, updatedBy: "dev_b", deletedAt: null, schemaVersion: 1 }
+          ]
+        },
+        {
+          id: "i_y",
+          cat: "fixed",
+          name: "Internet",
+          budgeted: "60",
+          real: "60",
+          updatedAt: 4500,
+          updatedBy: "dev_b",
+          deletedAt: null,
+          schemaVersion: 1,
+          purchases: []
+        },
+        {
+          id: "i_z",
+          cat: "var",
+          name: "Stale deleted item",
+          budgeted: "10",
+          real: "",
+          updatedAt: 3000,
+          updatedBy: "dev_b",
+          deletedAt: null,
+          schemaVersion: 1,
+          purchases: []
+        }
+      ],
+      updatedAt: 1000,
+      updatedBy: "dev_b",
+      deletedAt: null,
+      schemaVersion: 1
+    },
+    {
+      id: "p_old",
+      date: "2026-10-01",
+      title: "Octubre",
+      earners: [],
+      extraIncomes: [],
+      items: [{
+        id: "i_old_orphan",
+        cat: "var",
+        name: "Orphan",
+        budgeted: "20",
+        real: "",
+        updatedAt: 4000,
+        updatedBy: "dev_b",
+        deletedAt: null,
+        schemaVersion: 1,
+        purchases: []
+      }],
+      updatedAt: 1000,
+      updatedBy: "dev_b",
+      deletedAt: null,
+      schemaVersion: 1
+    }
+  ];
+
+  // Include a pending local outbox op updating i_y budgeted to 65 at t=6000
+  const pendingOutboxOps = [{
+    opId: "op_pending_1",
+    budgetId: "default",
+    entityType: "item",
+    entityId: "i_y",
+    periodId: "p_active",
+    itemId: "",
+    op: "upsert",
+    updatedAt: 6000,
+    updatedBy: "dev_a",
+    deletedAt: null,
+    schemaVersion: 1,
+    payload: { id: "i_y", cat: "fixed", name: "Internet", budgeted: "65", real: "60" },
+    status: "pending",
+    createdAt: 6000
+  }];
+
+  const { mergedState, stats } = mergeStates(deviceA, deviceB, { pendingOutboxOps });
+  // Keeps local device UI preferences
+  assert.equal(mergedState.lang, "es");
+  assert.equal(mergedState.theme, "dark");
+  assert.equal(mergedState.deviceId, "dev_a");
+  // Deleted period stays deleted & suppresses orphan child
+  assert.equal(mergedState.periods.length, 1);
+  assert.equal(mergedState.periods[0].id, "p_active");
+  assert.ok(stats.cascadeSuppressed >= 1);
+  // Active items: i_x (deviceA won) and i_y (pending local outbox won); i_z deleted
+  const items = mergedState.periods[0].items;
+  assert.deepEqual(items.map((i) => i.id).sort(), ["i_x", "i_y"]);
+  const ix = items.find((i) => i.id === "i_x");
+  assert.equal(ix.name, "Renta A (newer)");
+  assert.equal(ix.purchases.length, 2); // BOTH offline purchases consolidated automatically!
+  assert.equal(ix.real, "1050.00"); // Recomputed cleanly from consolidated purchases
+  const iy = items.find((i) => i.id === "i_y");
+  assert.equal(iy.budgeted, "65");
+  assert.ok(stats.tombstonesWon >= 1);
+
+  // Reconstruction directly checks no orphan leakage
+  const rec = reconstructStateFromEntityRows(
+    [{ pk: "default:item:orphan", budgetId: "default", entityType: "item", id: "orphan", periodId: "missing", updatedAt: 1, updatedBy: "dev_a", deletedAt: null, schemaVersion: 1, data: { name: "x" } }],
+    defaultData()
+  );
+  assert.equal(rec.periods.length, 0);
+
+  // mergeEntityRows direct check
+  const { mergedRows } = mergeEntityRows([], []);
+  assert.equal(mergedRows.length, 0);
+});
+
+test("Stage 2: storage-idb outbox helpers degrade gracefully in Node and sw.js precaches sync-engine.js", async () => {
+  const enq = await idbEnqueueOutboxOps([{ opId: "op_1", entityType: "item", entityId: "i_1", op: "upsert" }]);
+  assert.equal(enq.ok, false);
+  assert.equal(await idbAckOutboxOps(["op_1"]), false);
+  assert.equal(await idbClearSyncedOutbox("default"), false);
+  assert.equal(await idbGetOutboxCount("default"), 0);
+
+  const swCode = fs.readFileSync("./public/sw.js", "utf8");
+  assert.ok(swCode.includes("sync-engine.js"));
+  assert.ok(swCode.includes("noxbudget-v13-pwa-4"));
+});
+
+function createFakeIdb() {
+  const stores = {
+    meta: new Map(),
+    snapshots: new Map(),
+    entities: new Map(),
+    outbox: new Map()
+  };
+  const makeReq = (fn) => {
+    const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+    queueMicrotask(() => {
+      try {
+        req.result = fn();
+        if (typeof req.onsuccess === "function") req.onsuccess();
+      } catch (e) {
+        req.error = e;
+        if (typeof req.onerror === "function") req.onerror();
+      }
+    });
+    return req;
+  };
+  return {
+    _stores: stores,
+    transaction(name) {
+      const map = stores[name];
+      const tx = { oncomplete: null, onerror: null, onabort: null };
+      let pending = 0;
+      let finishScheduled = false;
+      const scheduleFinish = () => {
+        if (finishScheduled || pending > 0) return;
+        finishScheduled = true;
+        queueMicrotask(() => {
+          if (pending > 0) {
+            finishScheduled = false;
+            return;
+          }
+          if (typeof tx.oncomplete === "function") tx.oncomplete();
+        });
+      };
+      const wrapReq = (fn) => {
+        pending++;
+        const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+        queueMicrotask(() => {
+          try {
+            req.result = fn();
+            if (typeof req.onsuccess === "function") req.onsuccess();
+          } catch (e) {
+            req.error = e;
+            if (typeof req.onerror === "function") req.onerror();
+          } finally {
+            pending--;
+            scheduleFinish();
+          }
+        });
+        return req;
+      };
+      return {
+        get oncomplete() { return tx.oncomplete; },
+        set oncomplete(v) { tx.oncomplete = v; scheduleFinish(); },
+        get onerror() { return tx.onerror; },
+        set onerror(v) { tx.onerror = v; },
+        get onabort() { return tx.onabort; },
+        set onabort(v) { tx.onabort = v; },
+        objectStore() {
+          const keyField = name === "meta" ? "key" : (name === "outbox" ? "opId" : (name === "snapshots" ? "budgetId" : "pk"));
+          return {
+            get: (k) => wrapReq(() => map.get(k)),
+            put: (v) => wrapReq(() => { map.set(v[keyField], structuredClone(v)); return v[keyField]; }),
+            delete: (k) => wrapReq(() => { map.delete(k); }),
+            index: (idxName) => ({
+              getAll: (val) => wrapReq(() => Array.from(map.values()).filter((r) => idxName === "by_budget" ? r.budgetId === val : true))
+            })
+          };
+        }
+      };
+    }
+  };
+}
+
+function makeFakeJwt(role) {
+  const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ role })}.sig`;
+}
+
+test("Stage 3: readSupabaseConfig rejects missing env, insecure http, and service_role; resolveSyncStatus covers all states", () => {
+  assert.equal(readSupabaseConfig({}).configured, false);
+  assert.equal(readSupabaseConfig({ VITE_SUPABASE_URL: "http://evil.example.com", VITE_SUPABASE_ANON_KEY: makeFakeJwt("anon") }).reason, "invalid_url");
+  assert.equal(readSupabaseConfig({ VITE_SUPABASE_URL: "https://abc.supabase.co", VITE_SUPABASE_ANON_KEY: makeFakeJwt("service_role") }).reason, "forbidden_service_role");
+
+  const valid = readSupabaseConfig({ VITE_SUPABASE_URL: "https://abc.supabase.co/", VITE_SUPABASE_ANON_KEY: makeFakeJwt("anon") });
+  assert.equal(valid.configured, true);
+  assert.equal(valid.url, "https://abc.supabase.co");
+
+  assert.equal(resolveSyncStatus({ configured: false, signedIn: false, lang: "es" }).mode, "local_only");
+  assert.equal(resolveSyncStatus({ configured: true, signedIn: true, online: true, pendingCount: 0, lang: "es" }).mode, "synced");
+  assert.equal(resolveSyncStatus({ configured: true, signedIn: true, online: true, pendingCount: 3, lang: "en" }).label, "3 pending change(s)");
+  assert.equal(resolveSyncStatus({ configured: true, signedIn: true, online: false, pendingCount: 2, lang: "es" }).mode, "offline");
+  assert.equal(resolveSyncStatus({ configured: true, signedIn: true, online: true, syncing: true, lang: "es" }).mode, "syncing");
+  assert.equal(resolveSyncStatus({ configured: true, signedIn: true, online: true, lastError: "boom", lang: "es" }).mode, "error");
+
+  // Round-trip mapping preserves tombstones cleanly
+  const delRow = opToRemoteRow({ opId: "op1", budgetId: "default", entityType: "item", entityId: "i_1", op: "delete", deletedAt: 5000, updatedBy: "dev_a", schemaVersion: 1 }, "u_1");
+  assert.equal(delRow.payload, null);
+  assert.equal(delRow.deleted_at, 5000);
+  const backRow = remoteRowToEntityRow({ ...delRow, id: "srv_1", server_updated_at: "2026-12-27T00:00:00Z" });
+  assert.equal(backRow.data, null);
+  assert.equal(backRow.deletedAt, 5000);
+  assert.equal(backRow.serverUpdatedAt, "2026-12-27T00:00:00Z");
+});
+
+test("Stage 3: sync-adapter handles auth, first-link choices, incremental cursor push-pull-merge, offline error safety, and Stage 3.5 counter hook", async () => {
+  const fakeDb = createFakeIdb();
+  const env = { VITE_SUPABASE_URL: "https://demo.supabase.co", VITE_SUPABASE_ANON_KEY: makeFakeJwt("anon") };
+  const serverRows = new Map();
+  let serverClock = 1;
+  const calls = [];
+  let failNextPush = false;
+  let hookCalls = [];
+
+  const nextIso = () => `2026-12-27T10:00:${String(serverClock++).padStart(2, "0")}.000Z`;
+  const fakeFetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method || "GET", body: init.body || null });
+    const u = String(url);
+    if (u.includes("/auth/v1/token?grant_type=password")) {
+      return new Response(JSON.stringify({
+        access_token: makeFakeJwt("authenticated"),
+        refresh_token: "rt_1",
+        expires_in: 3600,
+        user: { id: "user_1", email: "user@example.com" }
+      }), { status: 200 });
+    }
+    if (u.includes("/auth/v1/otp")) {
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+    if (u.includes("/auth/v1/logout")) {
+      return new Response("", { status: 204 });
+    }
+    if (u.includes("/rest/v1/nox_entities") && (init.method || "GET") === "POST") {
+      if (failNextPush) return new Response(JSON.stringify({ message: "Network down" }), { status: 503 });
+      const rows = JSON.parse(init.body || "[]");
+      rows.forEach((r) => {
+        const key = `${r.user_id}:${r.budget_id}:${r.entity_type}:${r.entity_id}`;
+        const existing = serverRows.get(key);
+        serverRows.set(key, {
+          ...r,
+          id: existing ? existing.id : `srv_${serverRows.size + 1}`,
+          server_updated_at: nextIso()
+        });
+      });
+      return new Response("", { status: 201 });
+    }
+    if (u.includes("/rest/v1/nox_entities") && (init.method || "GET") === "GET") {
+      let rows = Array.from(serverRows.values()).sort((a, b) => a.server_updated_at.localeCompare(b.server_updated_at));
+      const mGt = u.match(/server_updated_at\.gt\.([^,&)]+)/);
+      if (mGt) {
+        const cutoff = decodeURIComponent(mGt[1]);
+        rows = rows.filter((r) => r.server_updated_at > cutoff);
+      }
+      return new Response(JSON.stringify(rows), { status: 200 });
+    }
+    return new Response("{}", { status: 404 });
+  };
+
+  const adapter = createSyncAdapter({
+    env,
+    fetchImpl: fakeFetch,
+    dbOverride: fakeDb,
+    onPostMerge: (payload) => { hookCalls.push(payload); }
+  });
+
+  // Sign in & OTP smoke check
+  const signInRes = await adapter.signInWithPassword("user@example.com", "secret123");
+  assert.equal(signInRes.ok, true);
+  assert.equal(adapter.isSignedIn(), true);
+  assert.equal((await adapter.sendMagicLinkOrOtp("user@example.com")).ok, true);
+
+  // Empty cloud -> inspect reports false -> upload_local
+  const localState = defaultData();
+  localState.deviceId = "dev_a";
+  localState.periods = [{
+    id: "p_1", date: "2026-12-01", title: "Dic", earners: [], extraIncomes: [],
+    items: [{ id: "i_1", cat: "var", name: "Super", budgeted: "100", real: "50", purchases: [], updatedAt: 1000, updatedBy: "dev_a", deletedAt: null, schemaVersion: 1 }],
+    updatedAt: 1000, updatedBy: "dev_a", deletedAt: null, schemaVersion: 1
+  }];
+
+  assert.equal((await adapter.inspectRemoteBudgetState()).hasRemoteData, false);
+  const linkRes = await adapter.executeInitialLink("upload_local", { localState });
+  assert.equal(linkRes.ok, true);
+  assert.equal(serverRows.size, 2); // period + item
+  assert.ok(hookCalls.length >= 1);
+  assert.equal(hookCalls[0].threshold, SYNC_AUTO_SNAPSHOT_THRESHOLD);
+  assert.equal(hookCalls[0].maxSnapshots, SYNC_AUTO_SNAPSHOT_MAX_KEEP);
+
+  // Simulate a second device adding an item on the server
+  serverRows.set("user_1:default:item:i_remote", {
+    id: "srv_remote",
+    user_id: "user_1",
+    budget_id: "default",
+    entity_type: "item",
+    entity_id: "i_remote",
+    period_id: "p_1",
+    item_id: "",
+    pin_id: "",
+    debt_id: "",
+    payload: { id: "i_remote", cat: "fixed", name: "Internet", budgeted: "60", real: "60" },
+    updated_at: 2000,
+    updated_by: "dev_b",
+    deleted_at: null,
+    schema_version: 1,
+    server_updated_at: nextIso()
+  });
+
+  // Queue a local edit in fakeDb outbox
+  fakeDb._stores.outbox.set("op_local_1", {
+    opId: "op_local_1",
+    budgetId: "default",
+    entityType: "item",
+    entityId: "i_1",
+    periodId: "p_1",
+    itemId: "",
+    op: "upsert",
+    updatedAt: 2500,
+    updatedBy: "dev_a",
+    deletedAt: null,
+    schemaVersion: 1,
+    payload: { id: "i_1", cat: "var", name: "Super Editado", budgeted: "120", real: "50" },
+    status: "pending",
+    createdAt: 2500
+  });
+
+  // Failed push leaves outbox intact without throwing
+  failNextPush = true;
+  const failRes = await adapter.syncNow({ localState });
+  assert.equal(failRes.ok, false);
+  assert.equal(fakeDb._stores.outbox.size, 1);
+
+  // Retry succeeds: pushes op_local_1, pulls ONLY after lastPulledCursor, merges i_remote, acks outbox, increments Stage 3.5 counter
+  failNextPush = false;
+  const syncRes = await adapter.syncNow({ localState });
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.pushed, 1);
+  assert.equal(syncRes.changed, true);
+  assert.equal(fakeDb._stores.outbox.size, 0); // cleared after ack
+  const itemIds = syncRes.nextState.periods[0].items.map((i) => i.id).sort();
+  assert.deepEqual(itemIds, ["i_1", "i_remote"]);
+  const pullWithCursor = calls.some((c) => c.method === "GET" && c.url.includes("server_updated_at.gt."));
+  assert.equal(pullWithCursor, true);
+  assert.ok((await adapter.getAutoSnapshotCounter()) >= 2);
+  await adapter.resetAutoSnapshotCounter();
+  assert.equal(await adapter.getAutoSnapshotCounter(), 0);
+
+  // Sign out clears session cleanly
+  await adapter.signOut();
+  assert.equal(adapter.isSignedIn(), false);
+});
+
+test("Stage 3: supabase/schema.sql enforces strict RLS + LWW trigger, sw.js precaches sync-adapter.js, and client has no service_role", () => {
+  const sql = fs.readFileSync("./supabase/schema.sql", "utf8");
+  assert.ok(sql.includes("enable row level security"));
+  assert.ok(sql.includes("force row level security"));
+  assert.ok(sql.includes("auth.uid() = user_id"));
+  assert.ok(sql.includes("server_updated_at"));
+  assert.ok(sql.includes("deleted_at"));
+  assert.ok(sql.includes("nox_entities_lww_before_update"));
+
+  const adapterSrc = fs.readFileSync("./sync-adapter.js", "utf8");
+  assert.ok(adapterSrc.includes("VITE_SUPABASE_URL"));
+  assert.ok(adapterSrc.includes("VITE_SUPABASE_ANON_KEY"));
+  assert.equal(/supabase\.co/.test(adapterSrc), false); // never hardcoded project URL
+
+  const swCode = fs.readFileSync("./public/sw.js", "utf8");
+  assert.ok(swCode.includes("sync-adapter.js"));
+  assert.ok(swCode.includes("noxbudget-v13-pwa-4"));
+});
 
 

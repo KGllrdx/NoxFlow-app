@@ -6,6 +6,7 @@
  */
 
 import { US_STATES, effectiveCountry, getLocalTodayISO, num, parseHours } from "./config.js";
+import { SYNC_SCHEMA_VERSION, createSyncMeta, isActiveEntity } from "./sync-schema.js";
 
 /**
  * Computes deposits, withdrawals, and net flow for a savings item.
@@ -16,6 +17,7 @@ export function getSavingsItemFlow(it) {
     let deposits = 0;
     let withdrawals = 0;
     it.purchases.forEach((pu) => {
+      if (!isActiveEntity(pu)) return;
       const amt = Math.max(0, num(pu && pu.amount));
       if (pu && pu.kind === "withdrawal") withdrawals += amt;
       else deposits += amt;
@@ -50,6 +52,7 @@ export function getItemRealSpent(it) {
   if (Array.isArray(it.purchases) && it.purchases.length > 0) {
     let sum = 0;
     it.purchases.forEach((pu) => {
+      if (!isActiveEntity(pu)) return;
       sum += num(pu.amount);
     });
     it.real = sum.toFixed(2);
@@ -269,6 +272,7 @@ export function calcTotals(p, defaultCountry = "US", options = {}) {
   let payrollReal = 0;
   let hasEarnerRealInput = false;
   (p.earners || []).forEach((e) => {
+    if (!isActiveEntity(e)) return;
     if (e.active !== false) {
       payrollNet += calcEarner(e, p, defaultCountry).net;
       const rawReal = e.realIncome != null ? String(e.realIncome).trim() : "";
@@ -282,6 +286,7 @@ export function calcTotals(p, defaultCountry = "US", options = {}) {
   let extraTotal = 0;
   let extraReceivedTotal = 0;
   (p.extraIncomes || []).forEach((ex) => {
+    if (!isActiveEntity(ex)) return;
     const amt = num(ex.amount);
     extraTotal += amt;
     if (ex.received) extraReceivedTotal += amt;
@@ -316,6 +321,7 @@ export function calcTotals(p, defaultCountry = "US", options = {}) {
     savings: { bud: 0, real: 0, deposits: 0, withdrawals: 0, net: 0 }
   };
   (p.items || []).forEach((it) => {
+    if (!isActiveEntity(it)) return;
     const b = num(it.budgeted);
     budgeted += b;
     const cKey = catSummary[it.cat] ? it.cat : "variable";
@@ -1075,6 +1081,31 @@ export function buildItemsForNewPeriod({
 export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
   if (!Array.isArray(periods) || periods.length === 0) return periods;
   const nowTs = options.nowTs || Date.now();
+  const tombstones = Array.isArray(options.tombstones) ? options.tombstones : [];
+  const report = { addedIds: [], removedIds: [], derivedUpdatedIds: [] };
+
+  const tombstonedItemKeysByPeriod = new Map();
+  if (tombstones.length > 0) {
+    tombstones.forEach((tb) => {
+      if (!tb || tb.entityType !== "item" || !tb.periodId) return;
+      const pid = String(tb.periodId);
+      let set = tombstonedItemKeysByPeriod.get(pid);
+      if (!set) {
+        set = new Set();
+        tombstonedItemKeysByPeriod.set(pid, set);
+      }
+      if (tb.id) set.add(String(tb.id));
+      if (tb.pinId) set.add(String(tb.pinId));
+      if (tb.debtId) set.add(String(tb.debtId));
+    });
+  }
+
+  const isTombstonedInPeriod = (periodId, ...keys) => {
+    if (tombstonedItemKeysByPeriod.size === 0) return false;
+    const set = tombstonedItemKeysByPeriod.get(String(periodId || ""));
+    if (!set || set.size === 0) return false;
+    return keys.some((k) => k && set.has(String(k)));
+  };
 
   const chronological = sortPeriodsByDateDesc(periods).reverse();
 
@@ -1141,8 +1172,11 @@ export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
           const hasPurchases = Array.isArray(match.purchases) && match.purchases.length > 0;
 
           if (!shouldExist && matchRealSpent === 0 && !hasPurchases && !match.recurring) {
-            targetPeriod.items.splice(matchIdx, 1);
+            const [removed] = targetPeriod.items.splice(matchIdx, 1);
+            if (removed && removed.id) report.removedIds.push(removed.id);
           } else {
+            const prevPrior = match.debtPriorPaid;
+            const prevRem = match.debtRemaining;
             if (!match.debtId || match.debtId === match.id) match.debtId = srcDebtId;
             if (!match.pinId) match.pinId = srcPinId;
             if (num(srcDebt.debtTotal) > 0) {
@@ -1158,14 +1192,18 @@ export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
             if (!match.name && srcDebt.name) match.name = srcDebt.name;
             match.debtPriorPaid = dp.priorPaid.toFixed(2);
             match.debtRemaining = Math.max(0, (num(match.debtTotal || dp.debtTotal) - dp.priorPaid - matchRealSpent)).toFixed(2);
+            if (match.id && (match.debtPriorPaid !== prevPrior || match.debtRemaining !== prevRem)) {
+              report.derivedUpdatedIds.push(match.id);
+            }
           }
-        } else if (shouldExist) {
+        } else if (shouldExist && !isTombstonedInPeriod(targetPeriod.id, srcDebtId, srcPinId, srcDebt.id)) {
           const prevBud = num(srcDebt.budgeted);
           const nextBud = dp.remaining > 0
             ? (prevBud > 0 ? Math.min(prevBud, dp.remaining).toFixed(2) : (srcDebt.budgeted || ""))
             : "";
+          const newId = `i_${nowTs}_${Math.random().toString(36).slice(2, 8)}`;
           targetPeriod.items.push({
-            id: `i_${nowTs}_${Math.random().toString(36).slice(2, 8)}`,
+            id: newId,
             pinId: srcPinId,
             debtId: srcDebtId,
             cat: "debt",
@@ -1189,8 +1227,11 @@ export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
             pinOpen: false,
             purchases: [],
             purchasesOpen: false,
-            cardClosed: false
+            cardClosed: false,
+            isDerived: true,
+            ...createSyncMeta({ updatedAt: 0, updatedBy: "derived", deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
           });
+          report.addedIds.push(newId);
         }
       });
 
@@ -1245,9 +1286,10 @@ export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
             match.pinDay = srcSav.pinDay;
           }
           if (!match.name && srcSav.name) match.name = srcSav.name;
-        } else if (shouldExist && (srcName || srcSav.recurring)) {
+        } else if (shouldExist && (srcName || srcSav.recurring) && !isTombstonedInPeriod(targetPeriod.id, srcPinId, srcSav.id)) {
+          const newId = `i_${nowTs}_${Math.random().toString(36).slice(2, 8)}`;
           targetPeriod.items.push({
-            id: `i_${nowTs}_${Math.random().toString(36).slice(2, 8)}`,
+            id: newId,
             pinId: srcPinId,
             debtId: "",
             cat: "savings",
@@ -1271,8 +1313,11 @@ export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
             pinOpen: false,
             purchases: [],
             purchasesOpen: false,
-            cardClosed: false
+            cardClosed: false,
+            isDerived: true,
+            ...createSyncMeta({ updatedAt: 0, updatedBy: "derived", deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
           });
+          report.addedIds.push(newId);
         }
       });
     }
@@ -1302,7 +1347,10 @@ export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
           const curSpent = Math.max(0, getItemRealSpent(it));
           const prevSpent = Math.max(0, getItemRealSpent(prevIt));
           if (curSpent > prevSpent || ((it.purchases || []).length > (prevIt.purchases || []).length)) {
+            if (prevIt && prevIt.id) report.removedIds.push(prevIt.id);
             deduped[prevIdx] = it;
+          } else if (it.id) {
+            report.removedIds.push(it.id);
           }
         }
         return;
@@ -1311,6 +1359,10 @@ export function syncCrossPeriodDebtsAndSavings(periods = [], options = {}) {
       deduped.push(it);
     });
     targetPeriod.items = deduped;
+  }
+
+  if (typeof options.onReport === "function") {
+    try { options.onReport(report); } catch (_) {}
   }
 
   return periods;

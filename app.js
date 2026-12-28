@@ -67,6 +67,23 @@ import {
   syncCrossPeriodDebtsAndSavings,
   sortPeriodsByDateDesc
 } from "./tax-engine.js";
+import {
+  SYNC_SCHEMA_VERSION,
+  genEntityId,
+  getOrCreateDeviceId,
+  createSyncMeta,
+  normalizeSyncMeta,
+  touchEntity,
+  buildTombstone,
+  upsertTombstone,
+  normalizeTombstones,
+  partitionActiveAndTombstones,
+  collectPeriodTombstones,
+  ensureStateSyncMeta
+} from "./sync-schema.js";
+import { DEFAULT_BUDGET_ID, mirrorStateToIndexedDb, idbEnqueueOutboxOps } from "./storage-idb.js";
+import { diffStatesToOutboxOps } from "./sync-engine.js";
+import { createSyncAdapter, resolveSyncStatus } from "./sync-adapter.js";
 
 function formatHoursHint(rawVal) {
   const s = String(rawVal || "");
@@ -90,7 +107,7 @@ function formatHoursSummary(e, res, isEn) {
 
 export function createBlankPeriod(id, dateStr, title, countryRule, currency) {
   return {
-    id: id || ("p_" + Date.now()),
+    id: id || genEntityId("p"),
     date: dateStr || getLocalTodayISO(),
     title: title || "",
     countryRule: countryRule || "",
@@ -108,12 +125,15 @@ export function createBlankPeriod(id, dateStr, title, countryRule, currency) {
     customPct: {},
     earners: [],
     extraIncomes: [],
-    items: []
+    items: [],
+    ...createSyncMeta({ updatedAt: Date.now(), updatedBy: "local", deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
   };
 }
 
 export function defaultData() {
   return {
+    schemaVersion: SYNC_SCHEMA_VERSION,
+    deviceId: "",
     lang: "es",
     theme: "light",
     accent: "#7851A9",
@@ -138,6 +158,7 @@ export function defaultData() {
     roomCode: "",
     lastPayFreq: "26",
     pinnedMonthly: [],
+    tombstones: [],
     activeId: "",
     periods: []
   };
@@ -169,7 +190,7 @@ export function normalizeEarnerObj(rawE, idx) {
   else if (rawBonusMode === "unit" || rawBonusMode === "per_unit" || rawBonusMode === "bono_unidad") bonusMode = "unit";
 
   return {
-    id: e.id || ("e_" + Date.now() + "_" + idx + "_" + Math.floor(Math.random() * 1000)),
+    id: e.id || genEntityId("e"),
     name: String(e.name || e.person || e.label || ""),
     active: e.active !== undefined ? !!e.active : true,
     cardClosed: !!e.cardClosed,
@@ -193,7 +214,8 @@ export function normalizeEarnerObj(rawE, idx) {
     step4c: e.step4c != null && e.step4c !== "" ? String(e.step4c) : "",
     veFormal: !!(e.veFormal || e.formalVe),
     customDedPct: e.customDedPct != null && e.customDedPct !== "" ? String(e.customDedPct) : "",
-    w4Open: !!e.w4Open
+    w4Open: !!e.w4Open,
+    ...normalizeSyncMeta(e, "legacy")
   };
 }
 
@@ -201,11 +223,12 @@ export function normalizeExtraObj(rawEx, idx) {
   const ex = rawEx || {};
   const amt = ex.amount != null && ex.amount !== "" ? String(ex.amount) : (ex.val != null ? String(ex.val) : (ex.value != null ? String(ex.value) : ""));
   return {
-    id: ex.id || ("ex_" + Date.now() + "_" + idx + "_" + Math.floor(Math.random() * 1000)),
+    id: ex.id || genEntityId("ex"),
     label: String(ex.label || ex.name || ex.concept || ex.title || ""),
     amount: amt,
     owner: ex.owner || "shared",
-    received: !!(ex.received || ex.inBank || ex.deposited)
+    received: !!(ex.received || ex.inBank || ex.deposited),
+    ...normalizeSyncMeta(ex, "legacy")
   };
 }
 
@@ -216,11 +239,12 @@ export function normalizeItemObj(rawIt, fallbackCat, idx) {
   let rl = it.real != null && it.real !== "" ? String(it.real) : (it.actual != null ? String(it.actual) : (it.spent != null ? String(it.spent) : ""));
   const rawPurchases = Array.isArray(it.purchases) ? it.purchases : (Array.isArray(it.subExpenses) ? it.subExpenses : []);
   const purchases = rawPurchases.map((pu, pIdx) => ({
-    id: pu.id || ("pu_" + Date.now() + "_" + idx + "_" + pIdx),
+    id: pu.id || genEntityId("pu"),
     note: String(pu.note || pu.label || pu.name || ""),
     amount: pu.amount != null && pu.amount !== "" ? String(pu.amount) : "",
     date: pu.date || "",
-    kind: (pu.kind === "withdrawal" || pu.type === "withdrawal") ? "withdrawal" : "deposit"
+    kind: (pu.kind === "withdrawal" || pu.type === "withdrawal") ? "withdrawal" : "deposit",
+    ...normalizeSyncMeta(pu, "legacy")
   }));
   const savingsKind = (it.savingsKind === "withdrawal" || it.kind === "withdrawal") ? "withdrawal" : "deposit";
   if (purchases.length > 0) {
@@ -228,11 +252,13 @@ export function normalizeItemObj(rawIt, fallbackCat, idx) {
       rl = getSavingsItemFlow({ cat: "savings", purchases }).net.toFixed(2);
     } else {
       let pSum = 0;
-      purchases.forEach((pu) => { pSum += num(pu.amount); });
+      purchases.forEach((pu) => {
+        if (pu.deletedAt == null) pSum += num(pu.amount);
+      });
       rl = pSum.toFixed(2);
     }
   }
-  const itemId = it.id || ("i_" + Date.now() + "_" + idx + "_" + Math.floor(Math.random() * 1000));
+  const itemId = it.id || genEntityId("i");
   return {
     id: itemId,
     pinId: String(it.pinId || itemId),
@@ -258,7 +284,8 @@ export function normalizeItemObj(rawIt, fallbackCat, idx) {
     pinOpen: !!it.pinOpen,
     purchases,
     purchasesOpen: !!it.purchasesOpen,
-    cardClosed: !!it.cardClosed
+    cardClosed: !!it.cardClosed,
+    ...normalizeSyncMeta(it, "legacy")
   };
 }
 
@@ -301,7 +328,7 @@ export function normalizePeriodObj(rawP, idx) {
   const projVal = p.projectedFunds != null ? num(p.projectedFunds) : (p.projected != null ? num(p.projected) : 0);
 
   return {
-    id: p.id || ("p_" + Date.now() + "_" + idx),
+    id: p.id || genEntityId("p"),
     date: p.date || p.cutDate || getLocalTodayISO(),
     title: String(p.title || p.name || p.cutName || ""),
     countryRule: cRule,
@@ -319,7 +346,24 @@ export function normalizePeriodObj(rawP, idx) {
     customPct: p.customPct && typeof p.customPct === "object" ? p.customPct : {},
     earners,
     extraIncomes,
-    items
+    items,
+    ...normalizeSyncMeta(p, "legacy")
+  };
+}
+
+export function normalizePinnedMonthlyObj(rawTpl) {
+  const t = rawTpl || {};
+  const pid = String(t.pinId || t.id || "").trim();
+  if (!pid) return null;
+  return {
+    id: String(t.id || pid),
+    pinId: pid,
+    cat: mapLegacyCategory(t.cat || "fixed"),
+    name: String(t.name || ""),
+    budgeted: t.budgeted != null ? String(t.budgeted) : "",
+    owner: t.owner || "shared",
+    pinDay: Math.max(1, Math.min(31, Math.round(num(t.pinDay) || 1))),
+    ...normalizeSyncMeta(t, "legacy")
   };
 }
 
@@ -339,6 +383,8 @@ export function normalizeImportedState(rawObj, fallbackPrefs = {}) {
   if (!rawPeriods) return null;
 
   const base = defaultData();
+  base.schemaVersion = SYNC_SCHEMA_VERSION;
+  base.deviceId = fallbackPrefs.deviceId || root.deviceId || "";
   base.lang = root.lang || fallbackPrefs.lang || "es";
   base.theme = normalizeThemeId(root.theme || fallbackPrefs.theme || "light");
   base.accent = root.accent || fallbackPrefs.accent || "#7851A9";
@@ -347,9 +393,52 @@ export function normalizeImportedState(rawObj, fallbackPrefs = {}) {
   base.onboardingCompleted = true;
   base.lastPayFreq = root.lastPayFreq || fallbackPrefs.lastPayFreq || "26";
   base.budgetSubTab = normalizeBudgetSubTab(root.budgetSubTab || fallbackPrefs.budgetSubTab);
-  base.pinnedMonthly = Array.isArray(root.pinnedMonthly) ? root.pinnedMonthly : [];
-  base.periods = sortPeriodsByDateDesc(rawPeriods.map((per, idx) => normalizePeriodObj(per, idx)));
-  syncCrossPeriodDebtsAndSavings(base.periods);
+
+  const tombstones = normalizeTombstones(root.tombstones);
+  const rawPins = Array.isArray(root.pinnedMonthly)
+    ? root.pinnedMonthly.map((tpl) => normalizePinnedMonthlyObj(tpl)).filter(Boolean)
+    : [];
+  const pinPart = partitionActiveAndTombstones(rawPins, "pinnedMonthly");
+  pinPart.tombstones.forEach((tb) => upsertTombstone(tombstones, tb));
+  base.pinnedMonthly = pinPart.active;
+
+  const normalizedPeriods = rawPeriods.map((per, idx) => normalizePeriodObj(per, idx));
+  const activePeriods = [];
+  normalizedPeriods.forEach((per) => {
+    if (per.deletedAt != null) {
+      const tb = buildTombstone({
+        entityType: "period",
+        id: per.id,
+        updatedBy: per.updatedBy,
+        deletedAt: per.deletedAt,
+        updatedAt: per.updatedAt,
+        schemaVersion: per.schemaVersion
+      });
+      if (tb) upsertTombstone(tombstones, tb);
+      return;
+    }
+    const earnerPart = partitionActiveAndTombstones(per.earners, "earner", { periodId: per.id });
+    earnerPart.tombstones.forEach((tb) => upsertTombstone(tombstones, tb));
+    per.earners = earnerPart.active;
+
+    const extraPart = partitionActiveAndTombstones(per.extraIncomes, "extra", { periodId: per.id });
+    extraPart.tombstones.forEach((tb) => upsertTombstone(tombstones, tb));
+    per.extraIncomes = extraPart.active;
+
+    const itemPart = partitionActiveAndTombstones(per.items, "item", { periodId: per.id });
+    itemPart.tombstones.forEach((tb) => upsertTombstone(tombstones, tb));
+    per.items = itemPart.active.map((it) => {
+      const puPart = partitionActiveAndTombstones(it.purchases, "purchase", { periodId: per.id, itemId: it.id });
+      puPart.tombstones.forEach((tb) => upsertTombstone(tombstones, tb));
+      it.purchases = puPart.active;
+      return it;
+    });
+    activePeriods.push(per);
+  });
+
+  base.periods = sortPeriodsByDateDesc(activePeriods);
+  base.tombstones = tombstones;
+  syncCrossPeriodDebtsAndSavings(base.periods, { tombstones: base.tombstones });
   base.activeId = root.activeId && base.periods.some((x) => x.id === root.activeId)
     ? root.activeId
     : (base.periods.length > 0 ? base.periods[0].id : "");
@@ -1564,11 +1653,31 @@ function initApp() {
       if (r) loaded.roomCode = r;
     } catch (e) {}
     loaded.periods = sortPeriodsByDateDesc(loaded.periods);
-    syncCrossPeriodDebtsAndSavings(loaded.periods);
+    let localDeviceId = "";
+    try {
+      localDeviceId = getOrCreateDeviceId(window.localStorage);
+    } catch (e) {
+      localDeviceId = getOrCreateDeviceId(null);
+    }
+    ensureStateSyncMeta(loaded, localDeviceId);
+    syncCrossPeriodDebtsAndSavings(loaded.periods, { tombstones: loaded.tombstones });
     return loaded;
   }
 
+  function cloneStateSnapshot(src) {
+    try {
+      return typeof structuredClone === "function" ? structuredClone(src) : JSON.parse(JSON.stringify(src));
+    } catch (_) {
+      try {
+        return JSON.parse(JSON.stringify(src));
+      } catch (__) {
+        return null;
+      }
+    }
+  }
+
   let state = loadState();
+  let lastOutboxSnapshot = cloneStateSnapshot(state);
   let onboardingDraft = {
     lang: state.lang === "en" ? "en" : "es",
     country: state.onboardingCompleted ? (state.defaultCountry || "") : "",
@@ -1948,22 +2057,227 @@ function initApp() {
     else window.addEventListener("load", doRegister, { once: true });
   }
 
+  let cloudSyncInfo = {
+    configured: false,
+    signedIn: false,
+    userEmail: "",
+    userId: "",
+    online: typeof navigator === "undefined" || navigator.onLine !== false,
+    syncing: false,
+    pendingCount: 0,
+    lastError: "",
+    lastSyncedAt: null
+  };
+  let awaitingFirstLinkChoice = false;
+  let syncFeedbackText = "";
+  let syncFeedbackIsError = false;
+  let syncOtpSent = false;
+  let lastPostMergeHookPayload = null;
+
+  const syncAdapter = createSyncAdapter({
+    onStatusChange: (info) => {
+      cloudSyncInfo = { ...cloudSyncInfo, ...info };
+      const resolved = resolveSyncStatus({ ...cloudSyncInfo, lang: state.lang });
+      setCloudStatus(resolved.cssClass, resolved.label, resolved.mode === "synced");
+      const modal = document.getElementById("cloudSyncModal");
+      if (modal && modal.classList.contains("open")) {
+        renderCloudSyncModal();
+      }
+    },
+    onPostMerge: (payload) => {
+      // Stage 3.5 hook: rolling IndexedDB auto-snapshots every 20 real changes (keep last 10).
+      lastPostMergeHookPayload = payload;
+    }
+  });
+
+  function setSyncFeedback(msg, isError = false) {
+    syncFeedbackText = String(msg || "");
+    syncFeedbackIsError = Boolean(isError);
+    const el = document.getElementById("syncFeedbackMsg");
+    if (!el) return;
+    if (!syncFeedbackText) {
+      el.textContent = "";
+      el.classList.add("hidden");
+      return;
+    }
+    el.textContent = syncFeedbackText;
+    el.style.color = syncFeedbackIsError ? "var(--red)" : "var(--text-muted)";
+    el.classList.remove("hidden");
+  }
+
+  function applyMergedStateFromCloud(nextState) {
+    if (!nextState || typeof nextState !== "object") return;
+    const prevLang = state.lang;
+    const prevTheme = state.theme;
+    const prevDevice = state.deviceId;
+    state = nextState;
+    state.lang = prevLang;
+    state.theme = prevTheme;
+    if (prevDevice) state.deviceId = prevDevice;
+    syncPeriodsOrder();
+    syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      window.localStorage.setItem("noxflow_theme", normalizeThemeId(state.theme));
+    } catch (_) {}
+    lastOutboxSnapshot = cloneStateSnapshot(state);
+    mirrorStateToIndexedDb(state, { deviceId: state.deviceId }).catch(() => {});
+    renderAll();
+  }
+
+  function renderCloudSyncModal() {
+    const isEn = state.lang === "en";
+    const resolved = resolveSyncStatus({ ...cloudSyncInfo, lang: state.lang });
+    setTxt("syncModTitle", isEn ? "Cloud Sync" : "Sincronización en la Nube");
+    setTxt("syncStatusBadge", resolved.label);
+
+    const btnNow = document.getElementById("btnSyncNow");
+    if (btnNow) {
+      btnNow.textContent = isEn ? "Sync now" : "Sincronizar ahora";
+      btnNow.disabled = !cloudSyncInfo.configured || !cloudSyncInfo.signedIn || cloudSyncInfo.syncing || !cloudSyncInfo.online || awaitingFirstLinkChoice;
+    }
+
+    const metaEl = document.getElementById("syncStatusMeta");
+    if (metaEl) {
+      if (!cloudSyncInfo.configured || !cloudSyncInfo.signedIn) {
+        metaEl.textContent = isEn
+          ? "Your data stays saved locally on this device."
+          : "Tus datos se guardan localmente en este dispositivo.";
+      } else if (cloudSyncInfo.lastSyncedAt) {
+        const dtStr = new Date(cloudSyncInfo.lastSyncedAt).toLocaleString(isEn ? "en-US" : "es-MX", {
+          month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"
+        });
+        metaEl.textContent = isEn
+          ? `Last sync: ${dtStr} · Pending: ${cloudSyncInfo.pendingCount}`
+          : `Última sync: ${dtStr} · Pendientes: ${cloudSyncInfo.pendingCount}`;
+      } else {
+        metaEl.textContent = isEn
+          ? `Pending local changes: ${cloudSyncInfo.pendingCount}`
+          : `Cambios locales pendientes: ${cloudSyncInfo.pendingCount}`;
+      }
+    }
+
+    const unconfPanel = document.getElementById("syncUnconfiguredPanel");
+    const authPanel = document.getElementById("syncAuthPanel");
+    const linkPanel = document.getElementById("syncFirstLinkPanel");
+    const acctPanel = document.getElementById("syncAccountPanel");
+    const otpRow = document.getElementById("syncOtpRow");
+
+    if (unconfPanel) unconfPanel.classList.toggle("hidden", cloudSyncInfo.configured);
+    if (authPanel) authPanel.classList.toggle("hidden", !cloudSyncInfo.configured || cloudSyncInfo.signedIn);
+    if (linkPanel) linkPanel.classList.toggle("hidden", !(cloudSyncInfo.configured && cloudSyncInfo.signedIn && awaitingFirstLinkChoice));
+    if (acctPanel) acctPanel.classList.toggle("hidden", !(cloudSyncInfo.configured && cloudSyncInfo.signedIn));
+    if (otpRow) otpRow.classList.toggle("hidden", !syncOtpSent);
+
+    setTxt("syncUnconfiguredTxt", isEn
+      ? "Cloud sync is not configured in this environment yet. You can keep using NoxBudget 100% locally with no limits."
+      : "La sincronización en la nube aún no está configurada en este entorno. Puedes seguir usando NoxBudget 100% en modo solo local sin límites.");
+    setTxt("syncAuthTitle", isEn ? "Connect account (optional)" : "Conectar cuenta (opcional)");
+    setTxt("btnSyncSignIn", isEn ? "Sign in" : "Entrar");
+    setTxt("btnSyncSignUp", isEn ? "Create account" : "Crear cuenta");
+    setTxt("btnSyncSendOtp", isEn ? "Send magic link / email code" : "Enviar enlace mágico / código por correo");
+    setTxt("btnSyncVerifyOtp", isEn ? "Verify" : "Verificar");
+    setTxt("syncFirstLinkTitle", isEn ? "Existing cloud data found" : "Ya existen datos en la nube");
+    setTxt("syncFirstLinkDesc", isEn
+      ? "Choose how to link this device before syncing:"
+      : "Elige cómo vincular este dispositivo antes de sincronizar:");
+    setTxt("btnSyncLinkMerge", isEn ? "Merge both (recommended)" : "Combinar ambos (recomendado)");
+    setTxt("btnSyncLinkCloud", isEn ? "Use cloud data" : "Usar datos de la nube");
+    setTxt("btnSyncLinkExport", isEn ? "Export local JSON first" : "Exportar JSON local primero");
+    setTxt("syncAccountLbl", isEn ? "Connected account" : "Cuenta conectada");
+    setTxt("btnSyncSignOut", isEn ? "Sign out" : "Cerrar sesión");
+    setTxt("syncUserEmail", cloudSyncInfo.userEmail || "");
+    setSyncFeedback(syncFeedbackText, syncFeedbackIsError);
+  }
+
+  async function runCloudSyncNow(showFeedback = false) {
+    if (!syncAdapter.isConfigured() || !syncAdapter.isSignedIn()) return;
+    if (awaitingFirstLinkChoice) return;
+    const isEn = state.lang === "en";
+    save(true);
+    const res = await syncAdapter.syncNow({ localState: state, budgetId: DEFAULT_BUDGET_ID });
+    if (res && res.ok) {
+      if (res.changed && res.nextState) {
+        applyMergedStateFromCloud(res.nextState);
+      }
+      if (showFeedback) {
+        setSyncFeedback(
+          isEn
+            ? `Synced (↑${res.pushed} · ↓${res.pulled})`
+            : `Sincronizado (↑${res.pushed} · ↓${res.pulled})`,
+          false
+        );
+      }
+    } else if (showFeedback && res && res.reason === "offline") {
+      setSyncFeedback(isEn ? "Offline — changes queued locally." : "Sin conexión — cambios guardados en cola.", false);
+    } else if (showFeedback && res && res.error) {
+      setSyncFeedback(res.error, true);
+    }
+  }
+
+  async function handlePostAuthLinkCheck() {
+    const isEn = state.lang === "en";
+    const alreadyLinked = await syncAdapter.isDeviceLinkedToCurrentUser(DEFAULT_BUDGET_ID);
+    if (alreadyLinked) {
+      awaitingFirstLinkChoice = false;
+      renderCloudSyncModal();
+      await runCloudSyncNow(true);
+      return;
+    }
+    const inspect = await syncAdapter.inspectRemoteBudgetState({ budgetId: DEFAULT_BUDGET_ID });
+    if (!inspect.ok) {
+      setSyncFeedback(isEn ? "Could not check cloud state. Retry when online." : "No se pudo verificar la nube. Reintenta con conexión.", true);
+      renderCloudSyncModal();
+      return;
+    }
+    if (!inspect.hasRemoteData) {
+      awaitingFirstLinkChoice = false;
+      setSyncFeedback(isEn ? "Empty cloud detected — uploading local data..." : "Nube vacía — subiendo tus datos locales...", false);
+      renderCloudSyncModal();
+      const up = await syncAdapter.executeInitialLink("upload_local", { localState: state, budgetId: DEFAULT_BUDGET_ID });
+      if (up.ok) {
+        setSyncFeedback(isEn ? "Local budget uploaded and synced." : "Presupuesto local subido y sincronizado.", false);
+      } else {
+        setSyncFeedback(up.error || (isEn ? "Upload failed" : "Error al subir datos"), true);
+      }
+      renderCloudSyncModal();
+      return;
+    }
+    awaitingFirstLinkChoice = true;
+    setSyncFeedback("", false);
+    renderCloudSyncModal();
+  }
+
   function setCloudStatus(mode, customTxt, forcePulse = false) {
     const btn = document.getElementById("cloudStatusBtn");
     if (!btn) return;
+    const dot = document.getElementById("cloudStatusDot");
     const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
     const conn = evaluateConnectivityState({ online: !isOffline, lang: state.lang });
+    const resolved = syncAdapter.isConfigured() && syncAdapter.isSignedIn()
+      ? resolveSyncStatus({ ...cloudSyncInfo, online: !isOffline, lang: state.lang })
+      : null;
+
+    let effectiveMode = mode || "saved";
     let nextText = customTxt;
-    if (!nextText) {
+    if (resolved) {
+      effectiveMode = resolved.cssClass;
+      if (!nextText) nextText = resolved.label;
+    } else if (!nextText) {
       if (mode === "syncing") nextText = tr("saving");
       else if (mode === "warn") nextText = tr("localSaved");
-      else nextText = conn.isOffline ? conn.cloudTitle : tr("saved");
+      else nextText = conn.isOffline ? conn.cloudTitle : (state.lang === "en" ? "Local only" : "Solo local");
     }
+
+    if (dot) {
+      dot.classList.toggle("hidden", !resolved);
+    }
+
     const prevMode = lastCloudMode;
-    if (prevMode !== mode) {
-      btn.classList.remove("saved", "syncing", "warn");
-      btn.classList.add(mode);
-      lastCloudMode = mode;
+    if (prevMode !== effectiveMode) {
+      btn.classList.remove("saved", "pending", "syncing", "warn");
+      btn.classList.add(effectiveMode);
+      lastCloudMode = effectiveMode;
     }
     if (btn.title !== nextText) {
       btn.title = nextText;
@@ -1971,7 +2285,7 @@ function initApp() {
     if (btn.getAttribute("aria-label") !== nextText) {
       btn.setAttribute("aria-label", nextText);
     }
-    if ((forcePulse || (mode === "saved" && prevMode === "syncing")) && !prefersReducedMotion()) {
+    if ((forcePulse || (effectiveMode === "saved" && prevMode === "syncing")) && !prefersReducedMotion()) {
       clearTimeout(cloudPulseTimer);
       btn.classList.remove("is-updated");
       const raf = typeof window !== "undefined" && window.requestAnimationFrame
@@ -1995,6 +2309,20 @@ function initApp() {
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
         window.localStorage.setItem("noxflow_theme", normalizeThemeId(state.theme));
         setCloudStatus("saved");
+        const nextSnap = cloneStateSnapshot(state);
+        if (lastOutboxSnapshot && nextSnap) {
+          const ops = diffStatesToOutboxOps(lastOutboxSnapshot, nextSnap, {
+            budgetId: DEFAULT_BUDGET_ID,
+            deviceId: state.deviceId || "local"
+          });
+          if (ops.length > 0) {
+            idbEnqueueOutboxOps(ops, { budgetId: DEFAULT_BUDGET_ID })
+              .then(() => syncAdapter.emitStatus(DEFAULT_BUDGET_ID))
+              .catch(() => {});
+          }
+        }
+        if (nextSnap) lastOutboxSnapshot = nextSnap;
+        mirrorStateToIndexedDb(state, { deviceId: state.deviceId }).catch(() => {});
       } catch (e) {
         setCloudStatus("warn");
       }
@@ -2774,14 +3102,14 @@ function initApp() {
       const row = document.createElement("div");
       row.className = "extra-row" + (isNewEx ? " anim-item-enter" : "");
       row.innerHTML =
-        `<input type="text" class="input" data-extra="${ex.id}" data-key="label" value="${esc(ex.label)}" placeholder="${isEn ? "Concept (e.g. Previous bank balance)" : "Concepto (ej. Saldo previo en banco)"}" />` +
-        `<input type="text" inputmode="decimal" class="input" data-extra="${ex.id}" data-key="amount" value="${esc(ex.amount)}" placeholder="0.00" />` +
-        `<select class="select" data-extra="${ex.id}" data-key="owner">${ownerOpts.replace(`value="${ex.owner}"`, `value="${ex.owner}" selected`)}</select>` +
-        `<label style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; font-weight:700; white-space:nowrap;">` +
+        `<input type="text" class="input extra-label-inp" data-extra="${ex.id}" data-key="label" value="${esc(ex.label)}" placeholder="${isEn ? "Concept (e.g. Previous bank balance)" : "Concepto (ej. Saldo previo en banco)"}" />` +
+        `<input type="text" inputmode="decimal" class="input extra-amount-inp" data-extra="${ex.id}" data-key="amount" value="${esc(ex.amount)}" placeholder="0.00" />` +
+        `<select class="select extra-owner-sel" data-extra="${ex.id}" data-key="owner">${ownerOpts.replace(`value="${ex.owner}"`, `value="${ex.owner}" selected`)}</select>` +
+        `<label class="extra-check-lbl" style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; font-weight:700; white-space:nowrap;">` +
           `<input type="checkbox" data-extra="${ex.id}" data-key="received"${ex.received ? " checked" : ""} />` +
           `<span>${isEn ? "In bank" : "En banco"}</span>` +
         `</label>` +
-        `<button type="button" class="btn-secondary" style="padding:6px 9px; color:var(--red);" data-action="del-extra" data-id="${ex.id}" aria-label="Eliminar ingreso extra">✕</button>`;
+        `<button type="button" class="del-item-btn extra-del-btn" style="width:28px; height:28px;" data-action="del-extra" data-id="${ex.id}" aria-label="Eliminar ingreso extra">✕</button>`;
       list.appendChild(row);
     });
     lastAddedExtraId = null;
@@ -3174,6 +3502,17 @@ function initApp() {
     }
   }
 
+  function autoSizeExpenseName(el) {
+    if (!el || el.tagName !== "TEXTAREA") return;
+    el.style.height = "auto";
+    if (!el.scrollHeight) {
+      el.style.height = "";
+      return;
+    }
+    const borderY = Math.max(0, el.offsetHeight - el.clientHeight);
+    el.style.height = `${el.scrollHeight + borderY}px`;
+  }
+
   function syncBlockCollapseUi(blockEl, cat, isCol) {
     if (!blockEl) return;
     const chev = blockEl.querySelector(`.block-head .chev-btn[data-cat="${cat}"]`);
@@ -3420,10 +3759,10 @@ function initApp() {
                     return (
                       `<div class="purchase-row${isSavingsCat ? " is-savings-row" : ""}">` +
                         kindSelHtml +
-                        `<input type="text" class="input" style="padding:6px 8px; font-size:12px;" data-purchase-item="${it.id}" data-purchase-id="${pu.id}" data-key="note" value="${esc(pu.note)}" placeholder="${isSavingsCat ? (isEn ? "Concept / destination" : "Concepto / destino") : (isEn ? "Store / concept" : "Comercio / detalle")}" />` +
-                        `<input type="text" inputmode="decimal" class="input" style="padding:6px 8px; font-size:12px;" data-purchase-item="${it.id}" data-purchase-id="${pu.id}" data-key="amount" value="${esc(pu.amount)}" placeholder="0.00" />` +
+                        `<input type="text" class="input purchase-note-inp" style="padding:6px 8px; font-size:12px;" data-purchase-item="${it.id}" data-purchase-id="${pu.id}" data-key="note" value="${esc(pu.note)}" placeholder="${isSavingsCat ? (isEn ? "Concept / destination" : "Concepto / destino") : (isEn ? "Store / concept" : "Comercio / detalle")}" />` +
+                        `<input type="text" inputmode="decimal" class="input purchase-amount-inp" style="padding:6px 8px; font-size:12px;" data-purchase-item="${it.id}" data-purchase-id="${pu.id}" data-key="amount" value="${esc(pu.amount)}" placeholder="0.00" />` +
                         `<input type="date" class="input purchase-date-inp" style="padding:5px 7px; font-size:11.5px;" data-purchase-item="${it.id}" data-purchase-id="${pu.id}" data-key="date" value="${esc(pu.date || "")}" />` +
-                        `<button type="button" class="del-item-btn" style="width:28px; height:28px;" data-action="del-purchase" data-item-id="${it.id}" data-purchase-id="${pu.id}" title="${isSavingsCat ? (isEn ? "Delete movement" : "Eliminar movimiento") : (isEn ? "Delete purchase" : "Eliminar compra")}" aria-label="${isSavingsCat ? (isEn ? "Delete movement" : "Eliminar movimiento") : (isEn ? "Delete purchase" : "Eliminar compra")}">✕</button>` +
+                        `<button type="button" class="del-item-btn purchase-del-btn" style="width:28px; height:28px;" data-action="del-purchase" data-item-id="${it.id}" data-purchase-id="${pu.id}" title="${isSavingsCat ? (isEn ? "Delete movement" : "Eliminar movimiento") : (isEn ? "Delete purchase" : "Eliminar compra")}" aria-label="${isSavingsCat ? (isEn ? "Delete movement" : "Eliminar movimiento") : (isEn ? "Delete purchase" : "Eliminar compra")}">✕</button>` +
                       `</div>`
                     );
                   }).join("") +
@@ -3530,7 +3869,7 @@ function initApp() {
                     `<div class="expense-card-body" style="display:flex; flex-direction:column; gap:9px;">` +
                       `<div class="expense-identity-row">` +
                         `<input type="checkbox" class="expense-chk" data-item="${it.id}" data-key="paid"${it.paid ? " checked" : ""} title="${isEn ? "Paid" : "Pagado"}" aria-label="${isEn ? "Paid" : "Pagado"}" />` +
-                        `<input type="text" class="input expense-name-inp" data-item="${it.id}" data-key="name" value="${esc(it.name)}" placeholder="${esc(namePlaceholder)}" />` +
+                        `<textarea rows="1" class="input expense-name-inp" data-item="${it.id}" data-key="name" placeholder="${esc(namePlaceholder)}" aria-label="${esc(namePlaceholder)}">${esc(it.name)}</textarea>` +
                         pinBtnHtml +
                       `</div>` +
                       pinPanelHtml +
@@ -3566,6 +3905,7 @@ function initApp() {
         `</div>`;
       wrap.appendChild(card);
     });
+    wrap.querySelectorAll("textarea.expense-name-inp").forEach(autoSizeExpenseName);
     lastAddedItemId = null;
     setupBudgetFabObserver();
   }
@@ -4035,7 +4375,7 @@ function initApp() {
 
     syncBudgetSubTabsUi();
     syncPeriodsOrder();
-    syncCrossPeriodDebtsAndSavings(state.periods);
+    syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
     const isEn = state.lang === "en";
     const p = activePeriod();
     const tot = calcTotals(p, state.defaultCountry);
@@ -5134,9 +5474,12 @@ function initApp() {
     const oldSeed = docClone.querySelector("#noxflowPreseedScript");
     if (oldSeed) oldSeed.remove();
 
+    const safeSeed = preseedObj && typeof preseedObj === "object"
+      ? { ...preseedObj, deviceId: "", roomCode: "", tombstones: [] }
+      : preseedObj;
     const seedScript = document.createElement("script");
     seedScript.id = "noxflowPreseedScript";
-    seedScript.textContent = "window.__NOXFLOW_PRESEED__ = " + JSON.stringify(preseedObj).replace(/<\/script>/gi, "<\\/script>") + ";";
+    seedScript.textContent = "window.__NOXFLOW_PRESEED__ = " + JSON.stringify(safeSeed).replace(/<\/script>/gi, "<\\/script>") + ";";
     docClone.querySelector("head").appendChild(seedScript);
     return "<!DOCTYPE html>\n" + docClone.outerHTML;
   }
@@ -5232,7 +5575,7 @@ function initApp() {
     }
     if (state.collapsedBlocks && state.collapsedBlocks[validCat]) markExpanded("block:" + validCat);
     state.collapsedBlocks[validCat] = false;
-    const newId = "i_" + Date.now();
+    const newId = genEntityId("i");
     p.items.push({
       id: newId,
       pinId: newId,
@@ -5258,13 +5601,15 @@ function initApp() {
       pinOpen: false,
       purchases: [],
       purchasesOpen: false,
-      cardClosed: false
+      cardClosed: false,
+      ...createSyncMeta({ updatedAt: Date.now(), updatedBy: state.deviceId || "local", deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
     });
+    touchEntity(p, state.deviceId || "local");
     lastAddedItemId = newId;
     renderBudget();
     save(false);
     if (focusAndScroll) {
-      const nameInp = document.querySelector(`input[data-item="${newId}"][data-key="name"]`);
+      const nameInp = document.querySelector(`[data-item="${newId}"][data-key="name"]`);
       const cardEl = nameInp ? nameInp.closest(".expense-card") : null;
       if (cardEl && typeof cardEl.scrollIntoView === "function") {
         cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
@@ -5337,8 +5682,101 @@ function initApp() {
       save(false);
     } else if (act === "cloud-ping") {
       save(true);
-      setCloudStatus("saved", null, true);
-      showToast(state.lang === "en" ? "All changes saved locally" : "Todos los cambios guardados localmente");
+      closeAllModals();
+      setSyncFeedback("", false);
+      renderCloudSyncModal();
+      const syncMod = document.getElementById("cloudSyncModal");
+      if (syncMod) syncMod.classList.add("open");
+      syncBudgetFabVisibility();
+      syncFloatingMenuVisibility();
+      syncAdapter.emitStatus(DEFAULT_BUDGET_ID).catch(() => {});
+    } else if (act === "sync-now") {
+      runCloudSyncNow(true).catch(() => {});
+    } else if (act === "sync-signin") {
+      const email = String((document.getElementById("syncEmailInp") || {}).value || "").trim();
+      const pass = String((document.getElementById("syncPassInp") || {}).value || "");
+      const isEn = state.lang === "en";
+      setSyncFeedback(isEn ? "Signing in..." : "Iniciando sesión...", false);
+      syncAdapter.signInWithPassword(email, pass).then(async (res) => {
+        if (!res.ok) {
+          setSyncFeedback(res.error || (isEn ? "Sign in failed" : "No se pudo iniciar sesión"), true);
+          return;
+        }
+        const passEl = document.getElementById("syncPassInp");
+        if (passEl) passEl.value = "";
+        syncOtpSent = false;
+        await handlePostAuthLinkCheck();
+      });
+    } else if (act === "sync-signup") {
+      const email = String((document.getElementById("syncEmailInp") || {}).value || "").trim();
+      const pass = String((document.getElementById("syncPassInp") || {}).value || "");
+      const isEn = state.lang === "en";
+      setSyncFeedback(isEn ? "Creating account..." : "Creando cuenta...", false);
+      syncAdapter.signUpWithPassword(email, pass).then(async (res) => {
+        if (!res.ok) {
+          setSyncFeedback(res.error || (isEn ? "Sign up failed" : "No se pudo crear la cuenta"), true);
+          return;
+        }
+        const passEl = document.getElementById("syncPassInp");
+        if (passEl) passEl.value = "";
+        if (res.needsEmailConfirm) {
+          setSyncFeedback(isEn ? "Check your email to confirm your account." : "Revisa tu correo para confirmar tu cuenta.", false);
+        } else {
+          await handlePostAuthLinkCheck();
+        }
+      });
+    } else if (act === "sync-send-otp") {
+      const email = String((document.getElementById("syncEmailInp") || {}).value || "").trim();
+      const isEn = state.lang === "en";
+      setSyncFeedback(isEn ? "Sending link / code..." : "Enviando enlace / código...", false);
+      syncAdapter.sendMagicLinkOrOtp(email).then((res) => {
+        if (!res.ok) {
+          setSyncFeedback(res.error || (isEn ? "Could not send code" : "No se pudo enviar el código"), true);
+          return;
+        }
+        syncOtpSent = true;
+        setSyncFeedback(isEn ? "Sent! Click the email link or enter the 6-digit code." : "¡Enviado! Abre el enlace o ingresa el código de 6 dígitos.", false);
+        renderCloudSyncModal();
+      });
+    } else if (act === "sync-verify-otp") {
+      const email = String((document.getElementById("syncEmailInp") || {}).value || "").trim();
+      const code = String((document.getElementById("syncOtpInp") || {}).value || "").trim();
+      const isEn = state.lang === "en";
+      setSyncFeedback(isEn ? "Verifying code..." : "Verificando código...", false);
+      syncAdapter.verifyEmailOtp(email, code).then(async (res) => {
+        if (!res.ok) {
+          setSyncFeedback(res.error || (isEn ? "Invalid code" : "Código inválido"), true);
+          return;
+        }
+        syncOtpSent = false;
+        const otpEl = document.getElementById("syncOtpInp");
+        if (otpEl) otpEl.value = "";
+        await handlePostAuthLinkCheck();
+      });
+    } else if (act === "sync-link-choice") {
+      const strategy = btn.getAttribute("data-strategy") === "use_cloud" ? "use_cloud" : "merge";
+      const isEn = state.lang === "en";
+      setSyncFeedback(isEn ? "Syncing..." : "Sincronizando...", false);
+      syncAdapter.executeInitialLink(strategy, { localState: state, budgetId: DEFAULT_BUDGET_ID }).then((res) => {
+        if (!res.ok) {
+          setSyncFeedback(res.error || (isEn ? "Sync failed" : "Error al sincronizar"), true);
+          return;
+        }
+        awaitingFirstLinkChoice = false;
+        if (res.nextState) applyMergedStateFromCloud(res.nextState);
+        setSyncFeedback(isEn ? "Device linked and synced." : "Dispositivo vinculado y sincronizado.", false);
+        renderCloudSyncModal();
+      });
+    } else if (act === "sync-link-export") {
+      triggerDownload("NoxBudget_Respaldo_" + getLocalTodayISO() + ".json", JSON.stringify(state, null, 2), "application/json");
+      setSyncFeedback(state.lang === "en" ? "Local JSON exported. Now choose an option above." : "Respaldo JSON exportado. Ahora elige una opción arriba.", false);
+    } else if (act === "sync-signout") {
+      awaitingFirstLinkChoice = false;
+      syncOtpSent = false;
+      syncAdapter.signOut().then(() => {
+        setSyncFeedback(state.lang === "en" ? "Signed out. Local data remains intact." : "Sesión cerrada. Tus datos locales siguen intactos.", false);
+        renderCloudSyncModal();
+      });
     } else if (act === "open-settings") {
       closeMobileSidebar();
       closeAllModals();
@@ -5389,6 +5827,16 @@ function initApp() {
     } else if (act === "confirm-delete-data") {
       const typed = (document.getElementById("delDataConfirmInp").value || "").trim().toUpperCase();
       if (typed !== "BORRAR" && typed !== "DELETE") return;
+      const delTs = Date.now();
+      const actor = state.deviceId || "local";
+      if (!Array.isArray(state.tombstones)) state.tombstones = [];
+      (state.periods || []).forEach((per) => {
+        collectPeriodTombstones(per, actor, delTs).forEach((tb) => upsertTombstone(state.tombstones, tb));
+      });
+      (state.pinnedMonthly || []).forEach((tpl) => {
+        const tb = buildTombstone({ entityType: "pinnedMonthly", id: tpl.id || tpl.pinId, updatedBy: actor, deletedAt: delTs });
+        if (tb) upsertTombstone(state.tombstones, tb);
+      });
       state.periods = [];
       state.pinnedMonthly = [];
       state.activeId = "";
@@ -5478,6 +5926,14 @@ function initApp() {
       document.getElementById("bulkDeleteModal").classList.add("open");
       syncFloatingMenuVisibility();
     } else if (act === "confirm-bulk-delete") {
+      const delTs = Date.now();
+      const actor = state.deviceId || "local";
+      if (!Array.isArray(state.tombstones)) state.tombstones = [];
+      state.periods.forEach((per) => {
+        if (histSelectedIds[per.id]) {
+          collectPeriodTombstones(per, actor, delTs).forEach((tb) => upsertTombstone(state.tombstones, tb));
+        }
+      });
       state.periods = state.periods.filter((per) => !histSelectedIds[per.id]);
       histSelectedIds = {};
       histSelectMode = false;
@@ -5581,7 +6037,7 @@ function initApp() {
       setPeriodPickerOpen(false);
       if (nextId && nextId !== state.activeId) {
         syncPeriodsOrder();
-        syncCrossPeriodDebtsAndSavings(state.periods);
+        syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
         state.activeId = nextId;
         renderAll();
         save(false);
@@ -5599,12 +6055,21 @@ function initApp() {
         payFreq: effFreq
       });
       if (built.effectivePayFreq) state.lastPayFreq = built.effectivePayFreq;
-      const np = createBlankPeriod("p_" + Date.now(), today, "", "", "");
-      np.items = built.items;
-      state.pinnedMonthly = built.nextPinnedMonthly;
+      const actor = state.deviceId || "local";
+      const nowTs = Date.now();
+      const np = createBlankPeriod(genEntityId("p"), today, "", "", "");
+      touchEntity(np, actor, nowTs);
+      np.items = (built.items || []).map((it) => ({
+        ...it,
+        ...createSyncMeta({ updatedAt: nowTs, updatedBy: actor, deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
+      }));
+      state.pinnedMonthly = (built.nextPinnedMonthly || []).map((tpl) => {
+        const normalizedTpl = normalizePinnedMonthlyObj(tpl);
+        return normalizedTpl || tpl;
+      });
       state.periods.unshift(np);
       syncPeriodsOrder();
-      syncCrossPeriodDebtsAndSavings(state.periods);
+      syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
       state.activeId = np.id;
       lastCreatedPeriodId = np.id;
       state.view = "budget";
@@ -5650,6 +6115,13 @@ function initApp() {
         closeAllModals();
         return;
       }
+      const victimPer = state.periods.find((x) => x.id === targetId);
+      if (victimPer) {
+        if (!Array.isArray(state.tombstones)) state.tombstones = [];
+        collectPeriodTombstones(victimPer, state.deviceId || "local", Date.now()).forEach((tb) => {
+          upsertTombstone(state.tombstones, tb);
+        });
+      }
       state.periods = state.periods.filter((x) => x.id !== targetId);
       state.activeId = state.periods.length > 0 ? state.periods[0].id : "";
       pendingDeletePeriodId = null;
@@ -5658,7 +6130,7 @@ function initApp() {
       save(true);
       showToast(state.lang === "en" ? "Budget period deleted" : "Presupuesto eliminado");
     } else if (act === "open-period") {
-      syncCrossPeriodDebtsAndSavings(state.periods);
+      syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
       state.activeId = btn.getAttribute("data-id");
       state.view = "budget";
       renderAll();
@@ -5666,14 +6138,16 @@ function initApp() {
     } else if (act === "add-earner") {
       if (!p) return;
       if (!p.earners) p.earners = [];
-      const newEid = "e_" + Date.now();
+      const newEid = genEntityId("e");
       const wasClosed = !!state.payrollClosed;
       p.earners.push({
         id: newEid, name: "", active: true, cardClosed: false, payType: "", rate: "",
         hours1: "", hours2: "", bonusMode: "tip", tips: "", bonusUnitAmount: "", bonusUnits: "",
         realIncome: "", overtime: false, payFreq: "",
-        w4: "", step2: false, residency: "", state: "", preTax: "", step3: "", step4c: "", w4Open: false
+        w4: "", step2: false, residency: "", state: "", preTax: "", step3: "", step4c: "", w4Open: false,
+        ...createSyncMeta({ updatedAt: Date.now(), updatedBy: state.deviceId || "local", deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
       });
+      touchEntity(p, state.deviceId || "local");
       lastAddedEarnerId = newEid;
       if (wasClosed) markExpanded("calc:main");
       state.payrollClosed = false;
@@ -5682,6 +6156,18 @@ function initApp() {
     } else if (act === "del-earner") {
       if (!p) return;
       const eid = btn.getAttribute("data-id");
+      const removeEarnerNow = (curP) => {
+        if (!curP) return;
+        const tb = buildTombstone({ entityType: "earner", id: eid, periodId: curP.id, updatedBy: state.deviceId || "local", deletedAt: Date.now() });
+        if (tb) {
+          if (!Array.isArray(state.tombstones)) state.tombstones = [];
+          upsertTombstone(state.tombstones, tb);
+        }
+        curP.earners = (curP.earners || []).filter((x) => x.id !== eid);
+        touchEntity(curP, state.deviceId || "local");
+        renderBudget();
+        save(false);
+      };
       const cardEl = btn.closest(".earner-card");
       if (cardEl && !prefersReducedMotion()) {
         if (deletingEarnerIds[eid]) return;
@@ -5689,16 +6175,10 @@ function initApp() {
         cardEl.classList.add("anim-item-exit");
         setTimeout(() => {
           delete deletingEarnerIds[eid];
-          const curP = activePeriod();
-          if (!curP) return;
-          curP.earners = (curP.earners || []).filter((x) => x.id !== eid);
-          renderBudget();
-          save(false);
+          removeEarnerNow(activePeriod());
         }, 155);
       } else {
-        p.earners = (p.earners || []).filter((x) => x.id !== eid);
-        renderBudget();
-        save(false);
+        removeEarnerNow(p);
       }
     } else if (act === "toggle-w4") {
       if (!p) return;
@@ -5712,9 +6192,13 @@ function initApp() {
     } else if (act === "add-extra") {
       if (!p) return;
       if (!p.extraIncomes) p.extraIncomes = [];
-      const newExId = "ex_" + Date.now();
+      const newExId = genEntityId("ex");
       const wasExtraClosed = !!state.calcExtraClosed;
-      p.extraIncomes.push({ id: newExId, label: "", amount: "", owner: "shared", received: false });
+      p.extraIncomes.push({
+        id: newExId, label: "", amount: "", owner: "shared", received: false,
+        ...createSyncMeta({ updatedAt: Date.now(), updatedBy: state.deviceId || "local", deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
+      });
+      touchEntity(p, state.deviceId || "local");
       lastAddedExtraId = newExId;
       if (wasExtraClosed) markExpanded("calc:extra");
       state.calcExtraClosed = false;
@@ -5723,6 +6207,18 @@ function initApp() {
     } else if (act === "del-extra") {
       if (!p) return;
       const xid = btn.getAttribute("data-id");
+      const removeExtraNow = (curP) => {
+        if (!curP) return;
+        const tb = buildTombstone({ entityType: "extra", id: xid, periodId: curP.id, updatedBy: state.deviceId || "local", deletedAt: Date.now() });
+        if (tb) {
+          if (!Array.isArray(state.tombstones)) state.tombstones = [];
+          upsertTombstone(state.tombstones, tb);
+        }
+        curP.extraIncomes = (curP.extraIncomes || []).filter((x) => x.id !== xid);
+        touchEntity(curP, state.deviceId || "local");
+        renderBudget();
+        save(false);
+      };
       const rowEl = btn.closest(".extra-row");
       if (rowEl && !prefersReducedMotion()) {
         if (deletingExtraIds[xid]) return;
@@ -5730,20 +6226,15 @@ function initApp() {
         rowEl.classList.add("anim-item-exit");
         setTimeout(() => {
           delete deletingExtraIds[xid];
-          const curP = activePeriod();
-          if (!curP) return;
-          curP.extraIncomes = (curP.extraIncomes || []).filter((x) => x.id !== xid);
-          renderBudget();
-          save(false);
+          removeExtraNow(activePeriod());
         }, 155);
       } else {
-        p.extraIncomes = (p.extraIncomes || []).filter((x) => x.id !== xid);
-        renderBudget();
-        save(false);
+        removeExtraNow(p);
       }
     } else if (act === "set-split-mode") {
       if (!p) return;
       p.splitMode = btn.getAttribute("data-mode");
+      touchEntity(p, state.deviceId || "local");
       renderBudget();
       save(false);
     } else if (act === "set-budget-subtab") {
@@ -5829,6 +6320,7 @@ function initApp() {
       const skItem = (p.items || []).find((x) => x.id === btn.getAttribute("data-id"));
       if (skItem) {
         skItem.savingsKind = btn.getAttribute("data-kind") === "withdrawal" ? "withdrawal" : "deposit";
+        touchEntity(skItem, state.deviceId || "local");
         renderBudget();
         save(false);
       }
@@ -5838,28 +6330,33 @@ function initApp() {
       if (targetIt) {
         const wasDrawerClosed = targetIt.purchasesOpen === false || !(Array.isArray(targetIt.purchases) && targetIt.purchases.length > 0);
         if (!Array.isArray(targetIt.purchases)) targetIt.purchases = [];
+        const nowTs = Date.now();
+        const actor = state.deviceId || "local";
         if (targetIt.purchases.length === 0 && num(targetIt.real) !== 0) {
           const initAmt = Math.abs(num(targetIt.real));
           const initKind = (targetIt.cat === "savings" && (targetIt.savingsKind === "withdrawal" || num(targetIt.real) < 0))
             ? "withdrawal"
             : "deposit";
           targetIt.purchases.push({
-            id: "pu_" + (Date.now() - 1),
+            id: genEntityId("pu"),
             note: targetIt.name || (targetIt.cat === "savings"
               ? (state.lang === "en" ? "Initial movement" : "Movimiento inicial")
               : (state.lang === "en" ? "Initial entry" : "Registro inicial")),
             amount: String(initAmt),
             date: p.date || getLocalTodayISO(),
-            kind: initKind
+            kind: initKind,
+            ...createSyncMeta({ updatedAt: nowTs, updatedBy: actor, deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
           });
         }
         targetIt.purchases.push({
-          id: "pu_" + Date.now(),
+          id: genEntityId("pu"),
           note: "",
           amount: "",
           date: p.date || getLocalTodayISO(),
-          kind: "deposit"
+          kind: "deposit",
+          ...createSyncMeta({ updatedAt: nowTs, updatedBy: actor, deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
         });
+        touchEntity(targetIt, actor, nowTs);
         targetIt.purchasesOpen = true;
         if (wasDrawerClosed) markExpanded("purchases:" + targetIt.id);
         renderBudget();
@@ -5884,11 +6381,19 @@ function initApp() {
       const pId = btn.getAttribute("data-purchase-id");
       const parentIt = (p.items || []).find((x) => x.id === pItemId);
       if (parentIt && Array.isArray(parentIt.purchases)) {
+        const actor = state.deviceId || "local";
+        const nowTs = Date.now();
+        const tb = buildTombstone({ entityType: "purchase", id: pId, periodId: p.id, itemId: parentIt.id, updatedBy: actor, deletedAt: nowTs });
+        if (tb) {
+          if (!Array.isArray(state.tombstones)) state.tombstones = [];
+          upsertTombstone(state.tombstones, tb);
+        }
         parentIt.purchases = parentIt.purchases.filter((pu) => pu.id !== pId);
         if (parentIt.purchases.length === 0) {
           parentIt.real = "";
           parentIt.purchasesOpen = false;
         }
+        touchEntity(parentIt, actor, nowTs);
         renderBudget();
         save(false);
       }
@@ -5903,6 +6408,7 @@ function initApp() {
           rItem.pinDay = Math.max(1, Math.min(31, Math.round(num(rItem.pinDay) || (parseISODateParts(p.date) || {}).day || 1)));
           if (!rItem.pinBaseBudgeted && rItem.budgeted) rItem.pinBaseBudgeted = rItem.budgeted;
           rItem.pinOpen = true;
+          touchEntity(rItem, state.deviceId || "local");
         } else {
           rItem.pinOpen = !rItem.pinOpen;
         }
@@ -5922,11 +6428,20 @@ function initApp() {
       if (!p) return;
       const uItem = (p.items || []).find((x) => x.id === btn.getAttribute("data-id"));
       if (uItem) {
+        const actor = state.deviceId || "local";
+        const nowTs = Date.now();
         const pid = String(uItem.pinId || uItem.id);
         uItem.recurring = false;
         uItem.pinOpen = false;
         uItem.pinDecision = "";
         uItem.pinPartialOpen = false;
+        touchEntity(uItem, actor, nowTs);
+        const removedPin = (state.pinnedMonthly || []).find((t) => String(t.pinId) === pid);
+        if (removedPin) {
+          if (!Array.isArray(state.tombstones)) state.tombstones = [];
+          const tb = buildTombstone({ entityType: "pinnedMonthly", id: removedPin.id || removedPin.pinId, updatedBy: actor, deletedAt: nowTs });
+          if (tb) upsertTombstone(state.tombstones, tb);
+        }
         state.pinnedMonthly = (state.pinnedMonthly || []).filter((t) => String(t.pinId) !== pid);
         renderBudget();
         save(false);
@@ -5936,6 +6451,8 @@ function initApp() {
       if (!p) return;
       const fItem = (p.items || []).find((x) => x.id === btn.getAttribute("data-id"));
       if (fItem) {
+        const actor = state.deviceId || "local";
+        const nowTs = Date.now();
         const freq = btn.getAttribute("data-freq") === "monthly" ? "monthly" : "each";
         fItem.recurring = true;
         fItem.pinId = fItem.pinId || fItem.id;
@@ -5943,21 +6460,30 @@ function initApp() {
         fItem.pinDay = Math.max(1, Math.min(31, Math.round(num(fItem.pinDay) || (parseISODateParts(p.date) || {}).day || 1)));
         if (!fItem.pinBaseBudgeted && fItem.budgeted) fItem.pinBaseBudgeted = fItem.budgeted;
         fItem.pinOpen = true;
+        touchEntity(fItem, actor, nowTs);
         if (freq === "monthly") {
           const idxM = (state.pinnedMonthly || []).findIndex((t) => String(t.pinId) === String(fItem.pinId));
           const tpl = {
+            id: String(idxM >= 0 && state.pinnedMonthly[idxM].id ? state.pinnedMonthly[idxM].id : fItem.pinId),
             pinId: String(fItem.pinId),
             cat: fItem.cat,
             name: fItem.name,
             budgeted: String(fItem.pinBaseBudgeted || fItem.budgeted || ""),
             owner: fItem.owner || "shared",
-            pinDay: fItem.pinDay
+            pinDay: fItem.pinDay,
+            ...createSyncMeta({ updatedAt: nowTs, updatedBy: actor, deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
           };
           if (idxM >= 0) state.pinnedMonthly[idxM] = tpl;
           else state.pinnedMonthly.push(tpl);
         } else {
           fItem.pinDecision = "";
           fItem.pinPartialOpen = false;
+          const removedPin = (state.pinnedMonthly || []).find((t) => String(t.pinId) === String(fItem.pinId));
+          if (removedPin) {
+            if (!Array.isArray(state.tombstones)) state.tombstones = [];
+            const tb = buildTombstone({ entityType: "pinnedMonthly", id: removedPin.id || removedPin.pinId, updatedBy: actor, deletedAt: nowTs });
+            if (tb) upsertTombstone(state.tombstones, tb);
+          }
           state.pinnedMonthly = (state.pinnedMonthly || []).filter((t) => String(t.pinId) !== String(fItem.pinId));
         }
         renderBudget();
@@ -5995,6 +6521,7 @@ function initApp() {
         } else {
           pmItem.pinPartialVal = curAmt > 0 ? curAmt.toFixed(2) : "";
         }
+        touchEntity(pmItem, state.deviceId || "local");
         renderBudget();
         save(false);
       }
@@ -6014,6 +6541,7 @@ function initApp() {
         } else {
           frItem.pinPartialVal = fillAmt.toFixed(2);
         }
+        touchEntity(frItem, state.deviceId || "local");
         renderBudget();
         save(false);
       }
@@ -6023,12 +6551,38 @@ function initApp() {
       const removeItemNow = () => {
         const curP = activePeriod();
         if (!curP) return;
+        const actor = state.deviceId || "local";
+        const nowTs = Date.now();
+        if (!Array.isArray(state.tombstones)) state.tombstones = [];
         const victim = (curP.items || []).find((x) => x.id === iid);
-        if (victim && victim.pinId) {
-          const pid = String(victim.pinId);
-          state.pinnedMonthly = (state.pinnedMonthly || []).filter((t) => String(t.pinId) !== pid);
+        if (victim) {
+          const itTb = buildTombstone({
+            entityType: "item",
+            id: victim.id,
+            periodId: curP.id,
+            pinId: victim.pinId || "",
+            debtId: victim.debtId || "",
+            updatedBy: actor,
+            deletedAt: nowTs
+          });
+          if (itTb) upsertTombstone(state.tombstones, itTb);
+          (victim.purchases || []).forEach((pu) => {
+            if (!pu || !pu.id) return;
+            const puTb = buildTombstone({ entityType: "purchase", id: pu.id, periodId: curP.id, itemId: victim.id, updatedBy: actor, deletedAt: nowTs });
+            if (puTb) upsertTombstone(state.tombstones, puTb);
+          });
+          if (victim.pinId) {
+            const pid = String(victim.pinId);
+            const removedPin = (state.pinnedMonthly || []).find((t) => String(t.pinId) === pid);
+            if (removedPin) {
+              const pTb = buildTombstone({ entityType: "pinnedMonthly", id: removedPin.id || removedPin.pinId, updatedBy: actor, deletedAt: nowTs });
+              if (pTb) upsertTombstone(state.tombstones, pTb);
+            }
+            state.pinnedMonthly = (state.pinnedMonthly || []).filter((t) => String(t.pinId) !== pid);
+          }
         }
         curP.items = (curP.items || []).filter((x) => x.id !== iid);
+        touchEntity(curP, actor, nowTs);
         renderBudget();
         save(false);
       };
@@ -6235,15 +6789,16 @@ function initApp() {
 
     if (t.id === "periodTitleInp") {
       p.title = t.value;
+      touchEntity(p, state.deviceId || "local");
       syncPeriodPickerDisplay(p);
       syncStickyPeriodBar(p, calcTotals(p, state.defaultCountry));
       save(false);
       return;
     }
-    if (t.id === "fxRateInp") { p.fxRate = t.value; save(false); return; }
-    if (t.id === "veBcvInp") { p.veBcv = t.value; updateBudgetLiveMetrics(false); save(false); return; }
-    if (t.id === "veEurInp") { p.veEur = t.value; updateBudgetLiveMetrics(false); save(false); return; }
-    if (t.id === "veParInp") { p.vePar = t.value; updateBudgetLiveMetrics(false); save(false); return; }
+    if (t.id === "fxRateInp") { p.fxRate = t.value; touchEntity(p, state.deviceId || "local"); save(false); return; }
+    if (t.id === "veBcvInp") { p.veBcv = t.value; touchEntity(p, state.deviceId || "local"); updateBudgetLiveMetrics(false); save(false); return; }
+    if (t.id === "veEurInp") { p.veEur = t.value; touchEntity(p, state.deviceId || "local"); updateBudgetLiveMetrics(false); save(false); return; }
+    if (t.id === "veParInp") { p.vePar = t.value; touchEntity(p, state.deviceId || "local"); updateBudgetLiveMetrics(false); save(false); return; }
 
     if (t.hasAttribute("data-earner")) {
       const eObj = (p.earners || []).find((x) => x.id === t.getAttribute("data-earner"));
@@ -6251,9 +6806,11 @@ function initApp() {
         const k = t.getAttribute("data-key");
         if (t.type === "checkbox") {
           eObj[k] = t.checked;
+          touchEntity(eObj, state.deviceId || "local");
           renderBudget();
         } else {
           eObj[k] = t.value;
+          touchEntity(eObj, state.deviceId || "local");
           updateBudgetLiveMetrics(false);
         }
         save(false);
@@ -6267,9 +6824,11 @@ function initApp() {
         const xk = t.getAttribute("data-key");
         if (t.type === "checkbox") {
           exObj[xk] = t.checked;
+          touchEntity(exObj, state.deviceId || "local");
           renderBudget();
         } else {
           exObj[xk] = t.value;
+          touchEntity(exObj, state.deviceId || "local");
           updateBudgetLiveMetrics(false);
         }
         save(false);
@@ -6284,6 +6843,7 @@ function initApp() {
         if (puObj) {
           const pk = t.getAttribute("data-key");
           puObj[pk] = pk === "kind" ? (t.value === "withdrawal" ? "withdrawal" : "deposit") : t.value;
+          touchEntity(puObj, state.deviceId || "local");
           if (pk === "kind") {
             t.classList.toggle("is-withdrawal", puObj.kind === "withdrawal");
             t.classList.toggle("is-deposit", puObj.kind !== "withdrawal");
@@ -6301,8 +6861,12 @@ function initApp() {
         const valNum = Math.round(num(t.value));
         if (valNum >= 1 && valNum <= 31) {
           pItem.pinDay = valNum;
+          touchEntity(pItem, state.deviceId || "local");
           const idxM = (state.pinnedMonthly || []).findIndex((tpl) => String(tpl.pinId) === String(pItem.pinId || pItem.id));
-          if (idxM >= 0) state.pinnedMonthly[idxM].pinDay = valNum;
+          if (idxM >= 0) {
+            state.pinnedMonthly[idxM].pinDay = valNum;
+            touchEntity(state.pinnedMonthly[idxM], state.deviceId || "local");
+          }
           refreshItemPinLive(pItem, p);
           save(false);
         }
@@ -6328,6 +6892,7 @@ function initApp() {
         }
         const budInp = document.querySelector(`input[data-item="${ptItem.id}"][data-key="budgeted"]`);
         if (budInp) budInp.value = ptItem.budgeted;
+        touchEntity(ptItem, state.deviceId || "local");
         refreshItemPinLive(ptItem, p);
         updateBudgetLiveMetrics(false);
         save(false);
@@ -6341,6 +6906,7 @@ function initApp() {
         const ik = t.getAttribute("data-key");
         if (t.type === "checkbox") {
           itObj[ik] = t.checked;
+          touchEntity(itObj, state.deviceId || "local");
           const cardEl = t.closest("[data-item-card]") || document.querySelector(`[data-item-card="${itObj.id}"]`);
           if (cardEl && ik === "paid") {
             cardEl.classList.toggle("paid-done", !!itObj.paid);
@@ -6352,7 +6918,9 @@ function initApp() {
           }
         } else {
           itObj[ik] = t.value;
+          touchEntity(itObj, state.deviceId || "local");
           if (ik === "name") {
+            autoSizeExpenseName(t);
             const cardEl = t.closest("[data-item-card]") || document.querySelector(`[data-item-card="${itObj.id}"]`);
             if (cardEl) syncExpenseCardCollapsedUi(cardEl, itObj);
           }
@@ -6364,6 +6932,9 @@ function initApp() {
             if (idxM >= 0) {
               if (ik === "name") state.pinnedMonthly[idxM].name = t.value;
               if (ik === "budgeted" && itObj.pinDecision !== "partial") state.pinnedMonthly[idxM].budgeted = t.value;
+              if (ik === "name" || (ik === "budgeted" && itObj.pinDecision !== "partial")) {
+                touchEntity(state.pinnedMonthly[idxM], state.deviceId || "local");
+              }
             }
             if (ik === "budgeted" || ik === "real") {
               refreshItemPinLive(itObj, p);
@@ -6376,7 +6947,7 @@ function initApp() {
             refreshSavingsCardLive(itObj, p);
           }
           if (itObj.cat === "debt" || itObj.cat === "savings") {
-            syncCrossPeriodDebtsAndSavings(state.periods);
+            syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
           }
           updateBudgetLiveMetrics(false);
         }
@@ -6388,6 +6959,7 @@ function initApp() {
     if (t.hasAttribute("data-split-pct")) {
       if (!p.customPct) p.customPct = {};
       p.customPct[t.getAttribute("data-split-pct")] = num(t.value);
+      touchEntity(p, state.deviceId || "local");
       const activeEarners = (p.earners || []).filter((e) => e.active !== false);
       let sharedTotal = 0;
       const personalTotals = {};
@@ -6519,6 +7091,7 @@ function initApp() {
     if (p) {
       if (t.id === "periodTitleInp") {
         p.title = t.value;
+        touchEntity(p, state.deviceId || "local");
         syncPeriodsOrder();
         renderBudget();
         save(false);
@@ -6526,8 +7099,9 @@ function initApp() {
       }
       if (t.id === "periodDateInp") {
         p.date = t.value;
+        touchEntity(p, state.deviceId || "local");
         syncPeriodsOrder();
-        syncCrossPeriodDebtsAndSavings(state.periods);
+        syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
         renderAll();
         save(false);
         return;
@@ -6537,13 +7111,14 @@ function initApp() {
         if (p.countryRule && !p.currency) {
           p.currency = getCountryDefaultCurrency(p.countryRule);
         }
+        touchEntity(p, state.deviceId || "local");
         renderBudget();
         save(false);
         return;
       }
-      if (t.id === "budgetCurrSel") { p.currency = t.value; renderBudget(); save(false); return; }
-      if (t.id === "syncPayrollChk") { p.syncPayroll = t.checked; renderBudget(); save(false); return; }
-      if (t.id === "splitBaseSelect") { p.splitBase = t.value; renderSplit(p); save(false); return; }
+      if (t.id === "budgetCurrSel") { p.currency = t.value; touchEntity(p, state.deviceId || "local"); renderBudget(); save(false); return; }
+      if (t.id === "syncPayrollChk") { p.syncPayroll = t.checked; touchEntity(p, state.deviceId || "local"); renderBudget(); save(false); return; }
+      if (t.id === "splitBaseSelect") { p.splitBase = t.value; touchEntity(p, state.deviceId || "local"); renderSplit(p); save(false); return; }
       if (t.hasAttribute("data-pin-item") || t.hasAttribute("data-pin-partial-inp")) {
         renderBudget();
         save(false);
@@ -6555,6 +7130,7 @@ function initApp() {
           const ek = t.getAttribute("data-key");
           if (eObj && ek) {
             eObj[ek] = t.type === "checkbox" ? t.checked : t.value;
+            touchEntity(eObj, state.deviceId || "local");
           }
           if (ek === "payFreq" && t.value) {
             state.lastPayFreq = t.value;
@@ -6566,6 +7142,7 @@ function initApp() {
             const pk = t.getAttribute("data-key");
             if (puObj && pk) {
               puObj[pk] = pk === "kind" ? (t.value === "withdrawal" ? "withdrawal" : "deposit") : t.value;
+              touchEntity(puObj, state.deviceId || "local");
             }
           }
         } else if (t.hasAttribute("data-item")) {
@@ -6573,6 +7150,7 @@ function initApp() {
           const ik = t.getAttribute("data-key");
           if (itObj && ik) {
             itObj[ik] = t.type === "checkbox" ? t.checked : t.value;
+            touchEntity(itObj, state.deviceId || "local");
           }
         }
         if (t.tagName === "SELECT" || t.type === "checkbox" || t.type === "date") {
@@ -6897,11 +7475,15 @@ function initApp() {
   window.addEventListener("online", () => {
     syncConnectivityUi();
     setCloudStatus(lastCloudMode || "saved");
+    if (syncAdapter.isConfigured() && syncAdapter.isSignedIn()) {
+      runCloudSyncNow(false).catch(() => {});
+    }
   });
 
   window.addEventListener("offline", () => {
     syncConnectivityUi();
     setCloudStatus(lastCloudMode || "saved");
+    syncAdapter.emitStatus(DEFAULT_BUDGET_ID).catch(() => {});
   });
 
   if (typeof window.matchMedia === "function") {
@@ -6919,6 +7501,19 @@ function initApp() {
   syncPwaInstallUi();
   syncConnectivityUi();
   registerServiceWorker();
+  mirrorStateToIndexedDb(state, { deviceId: state.deviceId, markInitialMigration: true }).catch(() => {});
+  syncAdapter.restoreSession().then((sess) => {
+    if (sess && syncAdapter.isConfigured()) {
+      handlePostAuthLinkCheck().catch(() => {});
+    }
+  }).catch(() => {});
+  // Stage 3.5 integration point (read-only snapshot counter accessor)
+  if (typeof window !== "undefined") {
+    window.__NOX_SYNC_STATUS__ = () => ({
+      ...cloudSyncInfo,
+      lastPostMergeHookPayload
+    });
+  }
 }
 
 if (typeof window !== "undefined" && typeof document !== "undefined") {
