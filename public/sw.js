@@ -13,6 +13,10 @@ const CORE_ASSETS = [
 const APP_MODULES = [
   "./styles.css",
   "./config.js",
+  "./sync-schema.js",
+  "./sync-engine.js",
+  "./sync-adapter.js",
+  "./storage-idb.js",
   "./tax-engine.js",
   "./app.js"
 ];
