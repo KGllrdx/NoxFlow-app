@@ -5801,13 +5801,20 @@ function initApp() {
     renderBudget();
     save(false);
     if (focusAndScroll) {
-      const nameInp = document.querySelector(`[data-item="${newId}"][data-key="name"]`);
-      const cardEl = nameInp ? nameInp.closest(".expense-card") : null;
-      if (cardEl && typeof cardEl.scrollIntoView === "function") {
-        cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
-      }
-      if (nameInp && typeof nameInp.focus === "function") {
-        nameInp.focus({ preventScroll: true });
+      const doFocusScroll = () => {
+        const nameInp = document.querySelector(`[data-item="${newId}"][data-key="name"]`);
+        const cardEl = (nameInp && nameInp.closest("[data-item-card]")) || document.querySelector(`[data-item-card="${newId}"]`);
+        if (cardEl && typeof cardEl.scrollIntoView === "function") {
+          cardEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+        }
+        if (nameInp && typeof nameInp.focus === "function") {
+          nameInp.focus({ preventScroll: true });
+        }
+      };
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(doFocusScroll);
+      } else {
+        doFocusScroll();
       }
     }
   }
@@ -6527,7 +6534,7 @@ function initApp() {
       });
       save(false);
     } else if (act === "add-item") {
-      addExpenseItemToCategory(btn.getAttribute("data-cat"), false);
+      addExpenseItemToCategory(btn.getAttribute("data-cat"), true);
     } else if (act === "toggle-speed-dial") {
       setSpeedDialOpen(!speedDialOpen);
     } else if (act === "close-speed-dial") {
@@ -6608,19 +6615,37 @@ function initApp() {
             ...createSyncMeta({ updatedAt: nowTs, updatedBy: actor, deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
           });
         }
+        const newPurchaseId = genEntityId("pu");
         targetIt.purchases.push({
-          id: genEntityId("pu"),
+          id: newPurchaseId,
           note: "",
           amount: "",
-          date: p.date || getLocalTodayISO(),
+          date: getLocalTodayISO(),
           kind: "deposit",
           ...createSyncMeta({ updatedAt: nowTs, updatedBy: actor, deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
         });
         touchEntity(targetIt, actor, nowTs);
+        targetIt.cardClosed = false;
         targetIt.purchasesOpen = true;
         if (wasDrawerClosed) markExpanded("purchases:" + targetIt.id);
         renderBudget();
         save(false);
+        const doPurchaseFocusScroll = () => {
+          const noteInp = document.querySelector(`[data-purchase-item="${targetIt.id}"][data-purchase-id="${newPurchaseId}"][data-key="note"]`);
+          const purRow = noteInp ? noteInp.closest(".purchase-row") : null;
+          const scrollTarget = purRow || noteInp;
+          if (scrollTarget && typeof scrollTarget.scrollIntoView === "function") {
+            scrollTarget.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
+          }
+          if (noteInp && typeof noteInp.focus === "function") {
+            noteInp.focus({ preventScroll: true });
+          }
+        };
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(doPurchaseFocusScroll);
+        } else {
+          doPurchaseFocusScroll();
+        }
       }
     } else if (act === "toggle-purchases") {
       if (!p) return;

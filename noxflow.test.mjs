@@ -3020,3 +3020,24 @@ test("Stage 3.5: sync-adapter reports remoteApplied separately and app.js keeps 
   assert.ok(htmlSrc.includes("syncSnapshotsList"));
   assert.ok(htmlSrc.includes("btnSyncSnapCreate"));
 });
+
+test("UX: add-item scrolls and focuses new expense card; add-purchase uses local today date, auto-expands, and scrolls/focuses new row", () => {
+  const appSrc = fs.readFileSync("./app.js", "utf8");
+
+  // add-item passes focusAndScroll = true
+  const addItemMatch = appSrc.match(/act === "add-item"[\s\S]{0,120}/);
+  assert.ok(addItemMatch);
+  assert.ok(addItemMatch[0].includes("addExpenseItemToCategory(btn.getAttribute(\"data-cat\"), true)"));
+
+  // add-purchase creates new purchase using getLocalTodayISO() (never p.date or toISOString)
+  const addPurStart = appSrc.indexOf('act === "add-purchase"');
+  assert.ok(addPurStart > 0);
+  const addPurBlock = appSrc.slice(addPurStart, addPurStart + 2600);
+  assert.ok(addPurBlock.includes("const newPurchaseId = genEntityId(\"pu\");"));
+  assert.ok(addPurBlock.includes("date: getLocalTodayISO(),"));
+  assert.equal(addPurBlock.includes("toISOString"), false);
+  assert.ok(addPurBlock.includes("targetIt.purchasesOpen = true;"));
+  assert.ok(addPurBlock.includes("scrollIntoView"));
+  assert.ok(addPurBlock.includes('block: "center"'));
+  assert.ok(addPurBlock.includes("noteInp.focus({ preventScroll: true })"));
+});
