@@ -1055,6 +1055,90 @@
     </div>
   </div>
 
+  <!-- MODAL: CREATE NEW CUT -->
+  <div id="newPeriodModal" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="newPerModTitle">
+    <div class="modal-box">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div id="newPerModTitle" class="sec-title" style="font-size:17px;">Crear Nuevo Corte</div>
+        <button type="button" id="btnCloseNewPerModal" class="icon-btn" style="width:34px; height:34px;" data-action="close-modals" aria-label="Cerrar crear nuevo corte">✕</button>
+      </div>
+
+      <div class="field-grp">
+        <label class="field-lbl" for="newPerTitleInp" id="newPerTitleLbl">Nombre del Corte</label>
+        <input type="text" id="newPerTitleInp" class="input" style="background:var(--bg-subtle);" placeholder="Ej. Pago Ene 1 / Quincena" autocomplete="off" />
+      </div>
+
+      <div class="field-grp">
+        <label class="field-lbl" for="newPerFreqSel" id="newPerFreqLbl">Frecuencia del Corte</label>
+        <select id="newPerFreqSel" class="select" style="background:var(--bg-subtle);">
+          <option value="52">Semanal (52 — cada semana)</option>
+          <option value="26">Bisemanal (26 — cada 2 semanas)</option>
+          <option value="24">Quincenal (24 — 2 veces al mes)</option>
+          <option value="12">Mensual (12 — 1 vez al mes)</option>
+          <option value="1">Anual / Pago Único (1)</option>
+        </select>
+      </div>
+
+      <div class="field-grp">
+        <div class="field-lbl" id="newPerDateLbl">Fecha del Corte</div>
+        <div class="new-per-date-opts" role="radiogroup" aria-labelledby="newPerDateLbl">
+          <label class="new-per-opt" id="newPerOptSuggestedWrap">
+            <input type="radio" name="newPerDateMode" value="suggested" id="newPerModeSuggested" />
+            <div class="new-per-opt-body">
+              <div class="new-per-opt-title" id="newPerSuggestedTitle">Próxima fecha de pago (Sugerido)</div>
+              <div class="new-per-opt-sub" id="newPerSuggestedMeta">—</div>
+            </div>
+          </label>
+          <label class="new-per-opt">
+            <input type="radio" name="newPerDateMode" value="today" id="newPerModeToday" />
+            <div class="new-per-opt-body">
+              <div class="new-per-opt-title" id="newPerTodayTitle">Día actual</div>
+            </div>
+          </label>
+          <label class="new-per-opt">
+            <input type="radio" name="newPerDateMode" value="manual" id="newPerModeManual" />
+            <div class="new-per-opt-body">
+              <div class="new-per-opt-title" id="newPerManualTitle">Seleccionar fecha manualmente...</div>
+            </div>
+          </label>
+        </div>
+        <div id="newPerManualWrap" class="hidden" style="margin-top:6px;">
+          <input type="date" id="newPerDateManualInp" class="input" style="background:var(--bg-subtle);" aria-label="Fecha manual del corte" />
+        </div>
+      </div>
+
+      <div class="field-grp">
+        <div class="field-lbl" id="newPerTypeLbl">Tipo de Presupuesto</div>
+        <div class="new-per-type-row">
+          <button type="button" class="new-per-type-card is-active" id="newPerTypePersonal" aria-pressed="true">
+            <span id="newPerTypePersonalTxt">Personal</span>
+          </button>
+          <button type="button" class="new-per-type-card is-disabled" id="newPerTypeShared" disabled aria-disabled="true">
+            <span id="newPerTypeSharedTxt">Compartido</span>
+            <span id="newPerTypeSharedTag" class="new-per-soon-tag">Próximamente</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="newPerInheritWrap" class="new-per-inherit-wrap hidden">
+        <label class="new-per-check" for="newPerInheritChk">
+          <input type="checkbox" id="newPerInheritChk" checked />
+          <div class="new-per-opt-body">
+            <div class="new-per-opt-title" id="newPerInheritTitle">Heredar personas y datos base</div>
+            <div class="new-per-opt-sub" id="newPerInheritSub">Copia nombre, país/moneda, frecuencia, tipo de pago y ajustes W-4. Sin tarifa, horas ni ingreso real.</div>
+          </div>
+        </label>
+      </div>
+
+      <div id="newPerErrMsg" class="hint-txt hidden" role="alert" style="color:var(--red);"></div>
+
+      <div class="grid-2" style="margin-top:4px;">
+        <button type="button" class="btn-secondary" id="btnCancelNewPer" data-action="close-modals">Cancelar</button>
+        <button type="button" class="btn-primary" id="btnConfirmNewPer" data-action="confirm-new-period">Crear Corte</button>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL: CLOUD SYNC & ACCOUNT (STAGE 3) -->
   <div id="cloudSyncModal" class="modal-bg">
     <div class="modal-box">
@@ -1239,6 +1323,9 @@
       <button type="button" id="cloudCoachGotItBtn" class="btn-primary cloud-coach-btn" data-action="dismiss-cloud-hint">Entendido</button>
     </div>
   </div>
+
+  <!-- UNIFIED NOXBUDGET DROPDOWN POPOVER -->
+  <div id="nbSelectMenu" class="nb-select-menu" role="listbox" aria-hidden="true"></div>
 
   <script type="module" src="./app.js"></script>
 </body>

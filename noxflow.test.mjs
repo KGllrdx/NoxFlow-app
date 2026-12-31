@@ -62,6 +62,9 @@ import {
   normalizeItemObj,
   normalizePinnedMonthlyObj,
   createBlankPeriod,
+  getPayFreqOptions,
+  cloneEarnersStructureForNewPeriod,
+  resolveNewPeriodDefaults,
   defaultData,
 } from "./app.js";
 import {
@@ -3083,3 +3086,168 @@ test("UX: guided tour closes sidebar without reopening, auto-runs once via noxbu
   assert.ok(htmlSrc.includes('id="cloudCoachArrow"'));
   assert.ok(htmlSrc.includes('data-action="dismiss-cloud-hint"'));
 });
+
+test("UX: Crear Nuevo Corte modal has generic placeholder (no Aubergine), aligned payFreq options, unified dropdowns, and optional earner structure cloning", () => {
+  // No previous cut -> hides suggested, defaults to today in local YYYY-MM-DD, empty title
+  const emptyDef = resolveNewPeriodDefaults({ prevPeriod: null, lastPayFreq: "24", todayIso: "2026-12-30" });
+  assert.equal(emptyDef.hasPrev, false);
+  assert.equal(emptyDef.title, "");
+  assert.equal(emptyDef.freq, "24");
+  assert.equal(emptyDef.todayDate, "2026-12-30");
+  assert.equal(emptyDef.suggestedDate, "");
+  assert.equal(emptyDef.defaultDateMode, "today");
+
+  // Previous cut -> NEVER prefills previous cut title ("Aubergine"), inherits freq including "1" (Annual / One-time)
+  const wk = resolveNewPeriodDefaults({ prevPeriod: { title: "Aubergine", date: "2026-12-15", payFreq: "52", earners: [] }, todayIso: "2026-12-30" });
+  assert.equal(wk.hasPrev, true);
+  assert.equal(wk.title, "");
+  assert.equal(wk.freq, "52");
+  assert.equal(wk.suggestedDate, "2026-12-22");
+  assert.equal(wk.defaultDateMode, "suggested");
+
+  const bi = resolveNewPeriodDefaults({ prevPeriod: { title: "Aubergine", date: "2026-12-15", payFreq: "26", earners: [] }, todayIso: "2026-12-30" });
+  assert.equal(bi.title, "");
+  assert.equal(bi.freq, "26");
+  assert.equal(bi.suggestedDate, "2026-12-29");
+
+  const sm = resolveNewPeriodDefaults({ prevPeriod: { title: "Quincena", date: "2026-12-15", payFreq: "24", earners: [] }, todayIso: "2026-12-30" });
+  assert.equal(sm.freq, "24");
+  assert.equal(sm.suggestedDate, "2026-12-30");
+
+  const mo = resolveNewPeriodDefaults({ prevPeriod: { title: "Mensual", date: "2026-12-15", payFreq: "12", earners: [] }, todayIso: "2026-12-30" });
+  assert.equal(mo.freq, "12");
+  assert.equal(mo.suggestedDate, "2027-01-15");
+
+  const yr = resolveNewPeriodDefaults({ prevPeriod: { title: "Bono Anual", date: "2026-12-15", payFreq: "1", earners: [] }, todayIso: "2026-12-30" });
+  assert.equal(yr.freq, "1");
+  assert.equal(yr.suggestedDate, "2027-12-15");
+
+  // Fallback when prevPeriod has invalid freq -> uses "26"
+  const badFreq = resolveNewPeriodDefaults({ prevPeriod: { title: "Corte", date: "2026-12-10", payFreq: "99", earners: [] }, lastPayFreq: "99", todayIso: "2026-12-30" });
+  assert.equal(badFreq.freq, "26");
+  assert.equal(badFreq.suggestedDate, "2026-12-24");
+
+  // Exact same 5 frequency options for Cut Frequency and Person Pay Frequency
+  assert.deepEqual(getPayFreqOptions(false).map((o) => o.value), ["52", "26", "24", "12", "1"]);
+  assert.deepEqual(getPayFreqOptions(true).map((o) => o.value), ["52", "26", "24", "12", "1"]);
+  assert.equal(getPayFreqOptions(false)[0].label, "Semanal (52 — cada semana)");
+  assert.equal(getPayFreqOptions(false)[1].label, "Bisemanal (26 — cada 2 semanas)");
+  assert.equal(getPayFreqOptions(false)[2].label, "Quincenal (24 — 2 veces al mes)");
+  assert.equal(getPayFreqOptions(false)[3].label, "Mensual (12 — 1 vez al mes)");
+  assert.equal(getPayFreqOptions(false)[4].label, "Anual / Pago Único (1)");
+
+  // Cloning earners copies structure & W-4 settings, clears rate/hours/tips, sets realIncome = "0.00", skips deleted
+  const cloned = cloneEarnersStructureForNewPeriod([
+    {
+      id: "e_old",
+      name: "Keith",
+      active: true,
+      payType: "hourly",
+      rate: "28.50",
+      hours1: "40",
+      hours2: "38:30",
+      bonusMode: "unit",
+      tips: "120",
+      bonusUnitAmount: "150",
+      bonusUnits: "2",
+      realIncome: "1850.00",
+      overtime: true,
+      payFreq: "26",
+      w4: "single",
+      step2: true,
+      residency: "resident",
+      state: "CA",
+      preTax: "100",
+      step3: "500",
+      step4c: "25",
+      veFormal: false,
+      customDedPct: "10",
+      w4Open: true
+    },
+    { id: "e_del", name: "Borrado", deletedAt: 123456 }
+  ], { actor: "dev_t", nowTs: 99999 });
+
+  assert.equal(cloned.length, 1);
+  assert.notEqual(cloned[0].id, "e_old");
+  assert.equal(cloned[0].name, "Keith");
+  assert.equal(cloned[0].active, true);
+  assert.equal(cloned[0].payType, "hourly");
+  assert.equal(cloned[0].payFreq, "26");
+  assert.equal(cloned[0].bonusMode, "unit");
+  assert.equal(cloned[0].overtime, true);
+  assert.equal(cloned[0].w4, "single");
+  assert.equal(cloned[0].step2, true);
+  assert.equal(cloned[0].residency, "resident");
+  assert.equal(cloned[0].state, "CA");
+  assert.equal(cloned[0].preTax, "100");
+  assert.equal(cloned[0].step3, "500");
+  assert.equal(cloned[0].step4c, "25");
+  assert.equal(cloned[0].customDedPct, "10");
+  assert.equal(cloned[0].w4Open, false);
+  // Cleared pay figures & realIncome reset to "0.00"
+  assert.equal(cloned[0].rate, "");
+  assert.equal(cloned[0].hours1, "");
+  assert.equal(cloned[0].hours2, "");
+  assert.equal(cloned[0].tips, "");
+  assert.equal(cloned[0].bonusUnitAmount, "");
+  assert.equal(cloned[0].bonusUnits, "");
+  assert.equal(cloned[0].realIncome, "0.00");
+
+  // calcEarner on cloned structure yields strictly finite zeros (no NaN)
+  const calcRes = calcEarner(cloned[0], { payFreq: "26" }, "US");
+  Object.values(calcRes).forEach((v) => assert.ok(Number.isFinite(v)));
+  assert.equal(calcRes.net, 0);
+
+  // Markup invariants in index.html (no Aubergine, aligned options, inherit checkbox, unified dropdown popover)
+  const htmlSrc = fs.readFileSync("./index.html", "utf8");
+  assert.ok(htmlSrc.includes('id="newPeriodModal"'));
+  assert.ok(htmlSrc.includes('id="newPerTitleInp"'));
+  assert.equal(htmlSrc.toLowerCase().includes("aubergine"), false);
+  assert.ok(htmlSrc.includes('id="newPerFreqSel"'));
+  assert.ok(htmlSrc.includes("Semanal (52 — cada semana)"));
+  assert.ok(htmlSrc.includes("Anual / Pago Único (1)"));
+  assert.ok(htmlSrc.includes('id="newPerInheritWrap"'));
+  assert.ok(htmlSrc.includes('id="newPerInheritChk"'));
+  assert.ok(htmlSrc.includes('id="newPerOptSuggestedWrap"'));
+  assert.ok(htmlSrc.includes('id="newPerModeSuggested"'));
+  assert.ok(htmlSrc.includes('id="newPerModeToday"'));
+  assert.ok(htmlSrc.includes('id="newPerModeManual"'));
+  assert.ok(htmlSrc.includes('id="newPerDateManualInp"'));
+  assert.ok(htmlSrc.includes('id="newPerTypePersonal"'));
+  assert.ok(htmlSrc.includes('id="newPerTypeShared" disabled'));
+  assert.ok(htmlSrc.includes("Próximamente"));
+  assert.ok(htmlSrc.includes('data-action="confirm-new-period"'));
+  assert.ok(htmlSrc.includes('id="nbSelectMenu"'));
+
+  // Unified dropdown styles in styles.css
+  const cssSrc = fs.readFileSync("./styles.css", "utf8");
+  assert.ok(cssSrc.includes(".nb-select-btn"));
+  assert.ok(cssSrc.includes(".nb-select-menu"));
+  assert.ok(cssSrc.includes(".nb-select-option"));
+  assert.ok(cssSrc.includes(".new-per-inherit-wrap"));
+
+  // Code invariants in app.js: no Aubergine in openNewPeriodModal, no toISOString, inherits structure cleanly
+  const appSrc = fs.readFileSync("./app.js", "utf8");
+  const openStart = appSrc.indexOf("function openNewPeriodModal()");
+  const openBlock = appSrc.slice(openStart, openStart + 4200);
+  assert.equal(openBlock.toLowerCase().includes("aubergine"), false);
+  assert.ok(openBlock.includes('titleInp.value = "";'));
+  assert.ok(openBlock.includes("getPayFreqOptions(isEn)"));
+  assert.ok(openBlock.includes("refreshAllNoxSelects(modal)"));
+  assert.equal(openBlock.includes("toISOString"), false);
+
+  const confirmStart = appSrc.indexOf('act === "confirm-new-period"');
+  const confirmBlock = appSrc.slice(confirmStart, confirmStart + 3600);
+  assert.ok(confirmBlock.includes("getLocalTodayISO()"));
+  assert.ok(confirmBlock.includes("cloneEarnersStructureForNewPeriod("));
+  assert.ok(confirmBlock.includes("evaluateMonthlyPinDue("));
+  assert.ok(confirmBlock.includes("np.payFreq = chosenFreq;"));
+  assert.equal(confirmBlock.includes("toISOString"), false);
+
+  // Standing invariants preserved
+  const configSrc = fs.readFileSync("./config.js", "utf8");
+  const swSrc = fs.readFileSync("./public/sw.js", "utf8");
+  assert.ok(configSrc.includes('STORAGE_KEY = "noxflow_v7_state"'));
+  assert.ok(swSrc.includes("noxbudget-v13-pwa-4"));
+});
+

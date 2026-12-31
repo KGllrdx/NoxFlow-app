@@ -60,6 +60,7 @@ import {
   calcTotals,
   parseISODateParts,
   inferPeriodPayFrequency,
+  computeNextPayDate,
   getMonthlyCycleAccumulation,
   evaluateMonthlyPinDue,
   getDebtProgress,
@@ -139,6 +140,82 @@ export function createBlankPeriod(id, dateStr, title, countryRule, currency) {
     extraIncomes: [],
     items: [],
     ...createSyncMeta({ updatedAt: Date.now(), updatedBy: "local", deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
+  };
+}
+
+/**
+ * Shared pay frequency options (single source of truth for Cut Frequency and Person Pay Frequency).
+ */
+export function getPayFreqOptions(isEn = false) {
+  return [
+    { value: "52", label: isEn ? "Weekly (52 — every week)" : "Semanal (52 — cada semana)" },
+    { value: "26", label: isEn ? "Bi-weekly (26 — every 2 weeks)" : "Bisemanal (26 — cada 2 semanas)" },
+    { value: "24", label: isEn ? "Semi-monthly (24 — twice a month)" : "Quincenal (24 — 2 veces al mes)" },
+    { value: "12", label: isEn ? "Monthly (12 — once a month)" : "Mensual (12 — 1 vez al mes)" },
+    { value: "1", label: isEn ? "Annual / One-time (1)" : "Anual / Pago Único (1)" }
+  ];
+}
+
+/**
+ * Pure helper to clone only the structural fields of previous earners for a new cut.
+ * Clears rate, hours, and extra/tip amounts and resets realIncome to "0.00" (editable).
+ */
+export function cloneEarnersStructureForNewPeriod(prevEarners, { actor = "local", nowTs = Date.now() } = {}) {
+  if (!Array.isArray(prevEarners)) return [];
+  return prevEarners
+    .filter((e) => e && !e.deletedAt)
+    .map((e) => ({
+      id: genEntityId("e"),
+      name: e.name != null ? String(e.name) : "",
+      active: e.active !== undefined ? !!e.active : true,
+      cardClosed: false,
+      payType: e.payType ? String(e.payType) : "",
+      rate: "",
+      hours1: "",
+      hours2: "",
+      bonusMode: e.bonusMode === "fixed" || e.bonusMode === "unit" ? e.bonusMode : "tip",
+      tips: "",
+      bonusUnitAmount: "",
+      bonusUnits: "",
+      realIncome: "0.00",
+      overtime: !!e.overtime,
+      payFreq: e.payFreq != null && e.payFreq !== "" ? String(e.payFreq) : "",
+      w4: e.w4 ? String(e.w4) : "",
+      step2: !!e.step2,
+      residency: e.residency ? String(e.residency) : "",
+      state: e.state ? String(e.state) : "",
+      preTax: e.preTax != null && e.preTax !== "" ? String(e.preTax) : "",
+      step3: e.step3 != null && e.step3 !== "" ? String(e.step3) : "",
+      step4c: e.step4c != null && e.step4c !== "" ? String(e.step4c) : "",
+      veFormal: !!e.veFormal,
+      customDedPct: e.customDedPct != null && e.customDedPct !== "" ? String(e.customDedPct) : "",
+      w4Open: false,
+      ...createSyncMeta({ updatedAt: nowTs, updatedBy: actor, deletedAt: null, schemaVersion: SYNC_SCHEMA_VERSION })
+    }));
+}
+
+/**
+ * Pure helper to compute defaults for the "Create New Cut" modal using local YYYY-MM-DD dates.
+ */
+export function resolveNewPeriodDefaults({
+  prevPeriod = null,
+  lastPayFreq = "26",
+  todayIso = getLocalTodayISO()
+} = {}) {
+  const validFreqs = new Set(["52", "26", "24", "12", "1"]);
+  const hasPrev = Boolean(prevPeriod && prevPeriod.date);
+  const inferred = prevPeriod
+    ? inferPeriodPayFrequency(prevPeriod, (prevPeriod.payFreq && validFreqs.has(String(prevPeriod.payFreq))) ? String(prevPeriod.payFreq) : lastPayFreq)
+    : (validFreqs.has(String(lastPayFreq)) ? String(lastPayFreq) : "26");
+  const freq = validFreqs.has(String(inferred)) ? String(inferred) : "26";
+  const suggestedDate = hasPrev ? computeNextPayDate(prevPeriod.date, freq) : "";
+  return {
+    hasPrev,
+    title: "",
+    freq,
+    todayDate: todayIso,
+    suggestedDate,
+    defaultDateMode: hasPrev && suggestedDate ? "suggested" : "today"
   };
 }
 
@@ -359,6 +436,7 @@ export function normalizePeriodObj(rawP, idx) {
     earners,
     extraIncomes,
     items,
+    ...(p.payFreq != null && p.payFreq !== "" ? { payFreq: String(p.payFreq) } : {}),
     ...normalizeSyncMeta(p, "legacy")
   };
 }
@@ -1589,6 +1667,7 @@ function initApp() {
   let saveTimer = null;
   let toastTimer = null;
   let pendingDeletePeriodId = null;
+  let newPeriodModalRefPeriod = null;
 
   /* Import Preview State */
   let importPreviewState = {
@@ -2633,6 +2712,9 @@ function initApp() {
 
   function setPeriodPickerOpen(nextOpen) {
     periodPickerOpen = Boolean(nextOpen);
+    if (periodPickerOpen && typeof closeNoxSelectMenu === "function") {
+      closeNoxSelectMenu();
+    }
     const wrap = document.getElementById("periodSelectWrap");
     const btn = document.getElementById("periodSelectBtn");
     const menu = document.getElementById("periodSelectMenu");
@@ -3319,12 +3401,10 @@ function initApp() {
           `<div class="earner-fields">` +
             `<div class="field-grp"><label class="field-lbl">${isEn ? "Pay Frequency" : "Frecuencia de Pago"}</label>` +
               `<select class="select" style="background:var(--bg-card);" data-earner="${e.id}" data-key="payFreq">` +
-                `<option value="">${selDefault}</option>` +
-                `<option value="52"${String(e.payFreq) === "52" ? " selected" : ""}>${isEn ? "Weekly (52 — every week)" : "Semanal (52 — cada semana)"}</option>` +
-                `<option value="26"${String(e.payFreq) === "26" ? " selected" : ""}>${isEn ? "Bi-weekly (26 — every 2 weeks)" : "Bisemanal (26 — cada 2 semanas)"}</option>` +
-                `<option value="24"${String(e.payFreq) === "24" ? " selected" : ""}>${isEn ? "Semi-monthly (24 — twice a month)" : "Quincenal (24 — 2 veces al mes)"}</option>` +
-                `<option value="12"${String(e.payFreq) === "12" ? " selected" : ""}>${isEn ? "Monthly (12 — once a month)" : "Mensual (12 — 1 vez al mes)"}</option>` +
-                `<option value="1"${String(e.payFreq) === "1" ? " selected" : ""}>${isEn ? "Annual / One-time (1)" : "Anual / Pago Único (1)"}</option>` +
+                `<option value="">${(() => { const cutFreq = (p && p.payFreq && ["52", "26", "24", "12", "1"].includes(String(p.payFreq))) ? String(p.payFreq) : (state.lastPayFreq || "26"); return isEn ? `Inherit from cut (${payFreqShortLabel(cutFreq, true)})` : `Heredar del corte (${payFreqShortLabel(cutFreq, false)})`; })()}</option>` +
+                getPayFreqOptions(isEn).map((opt) =>
+                  `<option value="${opt.value}"${String(e.payFreq) === opt.value ? " selected" : ""}>${esc(opt.label)}</option>`
+                ).join("") +
               `</select>` +
             `</div>` +
             `<div class="field-grp"><label class="field-lbl">${isEn ? "Pay Type" : "Tipo de Pago"}</label>` +
@@ -3486,7 +3566,10 @@ function initApp() {
   }
 
   function getEffectivePayFreq(p) {
-    return inferPeriodPayFrequency(p, state.lastPayFreq || "26");
+    const periodFallback = (p && p.payFreq && ["52", "26", "24", "12", "1"].includes(String(p.payFreq)))
+      ? String(p.payFreq)
+      : (state.lastPayFreq || "26");
+    return inferPeriodPayFrequency(p, periodFallback);
   }
 
   function payFreqShortLabel(freq, isEn) {
@@ -5369,6 +5452,7 @@ function initApp() {
     renderOnboarding();
     syncBudgetFabVisibility();
     syncFloatingMenuVisibility();
+    refreshAllNoxSelects(document);
   }
 
   /* Interactive Guided Tour (with Temporary Sample Period & Non-Destructive UI Restoration) */
@@ -5860,9 +5944,458 @@ function initApp() {
 
   function closeAllModals() {
     setPeriodPickerOpen(false);
+    closeNoxSelectMenu();
     document.querySelectorAll(".modal-bg").forEach((m) => { m.classList.remove("open"); });
     syncBudgetFabVisibility();
     syncFloatingMenuVisibility();
+  }
+
+  /* Unified NoxBudget Custom Dropdown Controller (matches .period-picker) */
+  let activeNoxSelect = null;
+  let activeNoxSelectBtn = null;
+  let noxSelectObserver = null;
+  let noxSelectSyncRaf = 0;
+
+  const nbSelectCheckSvg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+  const nbSelectChevSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+  function getNoxSelectAccessibleLabel(sel) {
+    if (!sel) return "";
+    const direct = sel.getAttribute("aria-label");
+    if (direct) return direct;
+    if (sel.id) {
+      const lbl = document.querySelector(`label[for="${CSS.escape ? CSS.escape(sel.id) : sel.id}"]`);
+      if (lbl && lbl.textContent) return lbl.textContent.trim();
+    }
+    const grp = sel.closest(".field-grp");
+    if (grp) {
+      const lbl = grp.querySelector(".field-lbl");
+      if (lbl && lbl.textContent) return lbl.textContent.trim();
+    }
+    return "";
+  }
+
+  function refreshNoxSelectButton(sel) {
+    if (!sel) return;
+    const wrap = sel.closest(".nb-select-wrap");
+    if (!wrap) return;
+    const btn = wrap.querySelector(".nb-select-btn");
+    if (!btn) return;
+    const lblSpan = btn.querySelector(".nb-select-label");
+    const selectedOpt = sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+    if (lblSpan) lblSpan.textContent = selectedOpt ? selectedOpt.textContent : "—";
+    btn.disabled = !!sel.disabled;
+    btn.classList.toggle("is-on-card", String(sel.style.background || "").includes("--bg-card"));
+    const isCompact = sel.id === "histSortSel" || sel.id === "annYearSel" || sel.classList.contains("extra-owner-sel") || sel.classList.contains("purchase-kind-sel") || sel.hasAttribute("data-imp-row");
+    btn.classList.toggle("is-compact", isCompact);
+    btn.classList.toggle("is-deposit", sel.classList.contains("is-deposit"));
+    btn.classList.toggle("is-withdrawal", sel.classList.contains("is-withdrawal"));
+    if (sel.style.width === "auto") wrap.classList.add("is-auto");
+    else if (sel.style.width) wrap.style.width = sel.style.width;
+    const ariaLbl = getNoxSelectAccessibleLabel(sel);
+    if (ariaLbl) btn.setAttribute("aria-label", ariaLbl);
+    const expanded = activeNoxSelect === sel;
+    wrap.classList.toggle("is-open", expanded);
+    btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+  }
+
+  function closeNoxSelectMenu(restoreFocus = false) {
+    const menu = document.getElementById("nbSelectMenu");
+    if (menu) {
+      menu.classList.remove("is-open", "is-flip-up");
+      menu.setAttribute("aria-hidden", "true");
+    }
+    const prevBtn = activeNoxSelectBtn;
+    if (activeNoxSelect) {
+      const prevWrap = activeNoxSelect.closest(".nb-select-wrap");
+      if (prevWrap) {
+        prevWrap.classList.remove("is-open");
+        const b = prevWrap.querySelector(".nb-select-btn");
+        if (b) b.setAttribute("aria-expanded", "false");
+      }
+    }
+    activeNoxSelect = null;
+    activeNoxSelectBtn = null;
+    if (restoreFocus && prevBtn && prevBtn.isConnected && typeof prevBtn.focus === "function") {
+      try { prevBtn.focus(); } catch (e) {}
+    }
+  }
+
+  function positionNoxSelectMenu(btn, menu) {
+    if (!btn || !menu) return;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 390;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 844;
+    const margin = 8;
+    const gap = 6;
+    const maxW = Math.max(180, vw - margin * 2);
+    const minW = Math.min(maxW, Math.max(rect.width, 168));
+    menu.style.minWidth = `${Math.round(minW)}px`;
+    menu.style.maxWidth = `${Math.round(maxW)}px`;
+    menu.style.maxHeight = "";
+
+    const spaceBelow = Math.max(0, vh - rect.bottom - margin - gap);
+    const spaceAbove = Math.max(0, rect.top - margin - gap);
+    const flipUp = spaceBelow < 185 && spaceAbove > spaceBelow;
+    const availH = Math.max(120, Math.min(290, Math.floor((flipUp ? spaceAbove : spaceBelow))));
+    menu.style.maxHeight = `${availH}px`;
+
+    const menuRect = menu.getBoundingClientRect();
+    const actualW = Math.min(maxW, Math.max(minW, menuRect.width || minW));
+    let left = rect.left;
+    if (left + actualW > vw - margin) left = vw - margin - actualW;
+    if (left < margin) left = margin;
+    menu.style.left = `${Math.round(left)}px`;
+
+    if (flipUp) {
+      menu.classList.add("is-flip-up");
+      const top = Math.max(margin, rect.top - gap - Math.min(availH, menu.scrollHeight || availH));
+      menu.style.top = `${Math.round(top)}px`;
+    } else {
+      menu.classList.remove("is-flip-up");
+      menu.style.top = `${Math.round(Math.min(vh - margin - 60, rect.bottom + gap))}px`;
+    }
+  }
+
+  function openNoxSelectMenu(sel, btn) {
+    if (!sel || !btn || sel.disabled) return;
+    if (activeNoxSelect === sel) {
+      closeNoxSelectMenu(true);
+      return;
+    }
+    setPeriodPickerOpen(false);
+    closeNoxSelectMenu(false);
+
+    const menu = document.getElementById("nbSelectMenu");
+    if (!menu) return;
+    menu.textContent = "";
+
+    const appendOptionBtn = (opt) => {
+      const ob = document.createElement("button");
+      ob.type = "button";
+      const isSelected = sel.value === opt.value && sel.selectedIndex === opt.index;
+      ob.className = "nb-select-option" + (isSelected ? " is-active" : "");
+      ob.setAttribute("role", "option");
+      ob.setAttribute("aria-selected", isSelected ? "true" : "false");
+      ob.dataset.optIndex = String(opt.index);
+      ob.disabled = !!opt.disabled;
+
+      const txt = document.createElement("span");
+      txt.className = "nb-select-opt-text";
+      txt.textContent = opt.textContent;
+      ob.appendChild(txt);
+
+      if (isSelected) {
+        const chk = document.createElement("span");
+        chk.className = "nb-select-opt-check";
+        chk.innerHTML = nbSelectCheckSvg;
+        ob.appendChild(chk);
+      }
+
+      ob.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (opt.disabled) return;
+        const targetSel = activeNoxSelect;
+        const changed = targetSel && (targetSel.selectedIndex !== opt.index || targetSel.value !== opt.value);
+        if (targetSel) {
+          targetSel.selectedIndex = opt.index;
+          targetSel.value = opt.value;
+          refreshNoxSelectButton(targetSel);
+        }
+        closeNoxSelectMenu(true);
+        if (targetSel && changed) {
+          targetSel.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      });
+      menu.appendChild(ob);
+    };
+
+    Array.from(sel.children).forEach((child) => {
+      if (child.tagName === "OPTGROUP") {
+        const grpLbl = document.createElement("div");
+        grpLbl.className = "nb-select-group-lbl";
+        grpLbl.textContent = child.label || "";
+        menu.appendChild(grpLbl);
+        Array.from(child.children).forEach((sub) => {
+          if (sub.tagName === "OPTION") appendOptionBtn(sub);
+        });
+      } else if (child.tagName === "OPTION") {
+        appendOptionBtn(child);
+      }
+    });
+
+    activeNoxSelect = sel;
+    activeNoxSelectBtn = btn;
+    const wrap = sel.closest(".nb-select-wrap");
+    if (wrap) wrap.classList.add("is-open");
+    btn.setAttribute("aria-expanded", "true");
+    menu.setAttribute("aria-hidden", "false");
+    positionNoxSelectMenu(btn, menu);
+    menu.classList.add("is-open");
+
+    const activeOptBtn = menu.querySelector(".nb-select-option.is-active") || menu.querySelector(".nb-select-option:not(:disabled)");
+    if (activeOptBtn && typeof activeOptBtn.scrollIntoView === "function") {
+      try { activeOptBtn.scrollIntoView({ block: "nearest" }); } catch (e) {}
+    }
+  }
+
+  function enhanceNoxSelect(sel) {
+    if (!sel || sel.tagName !== "SELECT" || !sel.classList.contains("select")) return;
+    if (!sel.parentNode) return;
+    if (sel.dataset.nbEnhanced === "1" && sel.closest(".nb-select-wrap")) {
+      refreshNoxSelectButton(sel);
+      return;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "nb-select-wrap" + (sel.style.width === "auto" ? " is-auto" : "");
+    if (sel.style.width && sel.style.width !== "auto") {
+      wrap.style.width = sel.style.width;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "nb-select-btn";
+    btn.setAttribute("role", "combobox");
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    btn.setAttribute("aria-controls", "nbSelectMenu");
+
+    const lbl = document.createElement("span");
+    lbl.className = "nb-select-label";
+    btn.appendChild(lbl);
+
+    const chev = document.createElement("span");
+    chev.className = "nb-select-chev";
+    chev.setAttribute("aria-hidden", "true");
+    chev.innerHTML = nbSelectChevSvg;
+    btn.appendChild(chev);
+
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openNoxSelectMenu(sel, btn);
+    });
+    btn.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (activeNoxSelect !== sel) {
+          openNoxSelectMenu(sel, btn);
+          const menu = document.getElementById("nbSelectMenu");
+          const target = menu && (menu.querySelector(".nb-select-option.is-active") || menu.querySelector(".nb-select-option:not(:disabled)"));
+          if (target && typeof target.focus === "function") target.focus();
+        }
+      }
+    });
+
+    sel.parentNode.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    wrap.appendChild(btn);
+    sel.classList.add("nb-select-native");
+    sel.setAttribute("tabindex", "-1");
+    sel.setAttribute("aria-hidden", "true");
+    sel.dataset.nbEnhanced = "1";
+    refreshNoxSelectButton(sel);
+  }
+
+  function refreshAllNoxSelects(root = document) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    root.querySelectorAll("select.select").forEach(enhanceNoxSelect);
+    if (activeNoxSelect && !activeNoxSelect.isConnected) {
+      closeNoxSelectMenu(false);
+    }
+  }
+
+  function scheduleRefreshNoxSelects() {
+    if (noxSelectSyncRaf) return;
+    const raf = typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame.bind(window)
+      : (fn) => setTimeout(fn, 16);
+    noxSelectSyncRaf = raf(() => {
+      noxSelectSyncRaf = 0;
+      refreshAllNoxSelects(document);
+    });
+  }
+
+  function initNoxSelects() {
+    refreshAllNoxSelects(document);
+    if (typeof MutationObserver === "function" && !noxSelectObserver) {
+      noxSelectObserver = new MutationObserver((muts) => {
+        for (const m of muts) {
+          if (m.target && m.target.id === "nbSelectMenu") continue;
+          if (m.type === "childList" && (m.addedNodes.length > 0 || m.removedNodes.length > 0)) {
+            scheduleRefreshNoxSelects();
+            return;
+          }
+        }
+      });
+      noxSelectObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    document.addEventListener("click", (ev) => {
+      if (!activeNoxSelect) return;
+      const t = ev.target;
+      if (t && t.closest && (t.closest("#nbSelectMenu") || t.closest(".nb-select-wrap"))) return;
+      closeNoxSelectMenu(false);
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (!activeNoxSelect) return;
+      const menu = document.getElementById("nbSelectMenu");
+      if (!menu || !menu.classList.contains("is-open")) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        closeNoxSelectMenu(true);
+        return;
+      }
+      const opts = Array.from(menu.querySelectorAll(".nb-select-option:not(:disabled)"));
+      if (opts.length === 0) return;
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const cur = opts.indexOf(document.activeElement);
+        const next = ev.key === "ArrowDown"
+          ? (cur >= 0 ? (cur + 1) % opts.length : 0)
+          : (cur >= 0 ? (cur - 1 + opts.length) % opts.length : opts.length - 1);
+        opts[next].focus();
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        opts[0].focus();
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        opts[opts.length - 1].focus();
+      }
+    }, true);
+    window.addEventListener("resize", () => {
+      if (activeNoxSelect && activeNoxSelectBtn) {
+        const menu = document.getElementById("nbSelectMenu");
+        if (menu && menu.classList.contains("is-open")) positionNoxSelectMenu(activeNoxSelectBtn, menu);
+      }
+    });
+    window.addEventListener("scroll", (ev) => {
+      if (!activeNoxSelect) return;
+      if (ev.target && ev.target.closest && ev.target.closest("#nbSelectMenu")) return;
+      closeNoxSelectMenu(false);
+    }, true);
+  }
+
+  function updateNewPeriodModalPreview() {
+    const isEn = state.lang === "en";
+    const freqSel = document.getElementById("newPerFreqSel");
+    const validFreqs = new Set(["52", "26", "24", "12", "1"]);
+    const freq = freqSel && validFreqs.has(String(freqSel.value)) ? String(freqSel.value) : "26";
+    const todayIso = getLocalTodayISO();
+
+    const optSuggestedWrap = document.getElementById("newPerOptSuggestedWrap");
+    const suggestedMeta = document.getElementById("newPerSuggestedMeta");
+    const todayTitle = document.getElementById("newPerTodayTitle");
+    const manualWrap = document.getElementById("newPerManualWrap");
+    const manualInp = document.getElementById("newPerDateManualInp");
+    const errEl = document.getElementById("newPerErrMsg");
+    const modeEl = document.querySelector('input[name="newPerDateMode"]:checked');
+    const mode = modeEl ? modeEl.value : "today";
+
+    const hasPrev = Boolean(newPeriodModalRefPeriod && newPeriodModalRefPeriod.date);
+    if (optSuggestedWrap) optSuggestedWrap.classList.toggle("hidden", !hasPrev);
+    if (hasPrev && suggestedMeta) {
+      const nextIso = computeNextPayDate(newPeriodModalRefPeriod.date, freq);
+      suggestedMeta.textContent = `${formatNaturalDate(nextIso, "short", state.lang)} (${nextIso})`;
+      if (manualInp && !manualInp.value) manualInp.value = nextIso;
+    } else if (manualInp && !manualInp.value) {
+      manualInp.value = todayIso;
+    }
+
+    if (todayTitle) {
+      todayTitle.textContent = isEn ? `Today (${todayIso})` : `Día actual (${todayIso})`;
+    }
+    if (manualWrap) {
+      manualWrap.classList.toggle("hidden", mode !== "manual");
+    }
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  function openNewPeriodModal() {
+    const modal = document.getElementById("newPeriodModal");
+    if (!modal) return;
+    const isEn = state.lang === "en";
+    const latestPrev = (state.periods && state.periods.length > 0) ? state.periods[0] : null;
+    newPeriodModalRefPeriod = latestPrev;
+
+    const todayIso = getLocalTodayISO();
+    const defs = resolveNewPeriodDefaults({
+      prevPeriod: latestPrev,
+      lastPayFreq: state.lastPayFreq || "26",
+      todayIso
+    });
+
+    setTxt("newPerModTitle", isEn ? "Create New Cut" : "Crear Nuevo Corte");
+    setTxt("newPerTitleLbl", isEn ? "Cut Name" : "Nombre del Corte");
+    setTxt("newPerFreqLbl", isEn ? "Cut Frequency" : "Frecuencia del Corte");
+    setTxt("newPerDateLbl", isEn ? "Cut Date" : "Fecha del Corte");
+    setTxt("newPerSuggestedTitle", isEn ? "Next pay date (Suggested)" : "Próxima fecha de pago (Sugerido)");
+    setTxt("newPerManualTitle", isEn ? "Select date manually..." : "Seleccionar fecha manualmente...");
+    setTxt("newPerTypeLbl", isEn ? "Budget Type" : "Tipo de Presupuesto");
+    setTxt("newPerTypePersonalTxt", isEn ? "Personal" : "Personal");
+    setTxt("newPerTypeSharedTxt", isEn ? "Shared" : "Compartido");
+    setTxt("newPerTypeSharedTag", isEn ? "Coming soon" : "Próximamente");
+    setTxt("newPerInheritTitle", isEn ? "Inherit people and base settings" : "Heredar personas y datos base");
+    setTxt(
+      "newPerInheritSub",
+      isEn
+        ? "Copies name, country/currency, frequency, pay type, and W-4 settings. Clears rate, hours, and resets actual income to 0.00."
+        : "Copia nombre, país/moneda, frecuencia, tipo de pago y ajustes W-4. Sin tarifa, horas ni ingreso real."
+    );
+    setTxt("btnCancelNewPer", isEn ? "Cancel" : "Cancelar");
+    setTxt("btnConfirmNewPer", isEn ? "Create Cut" : "Crear Corte");
+
+    const closeBtn = document.getElementById("btnCloseNewPerModal");
+    if (closeBtn) closeBtn.setAttribute("aria-label", isEn ? "Close create new cut" : "Cerrar crear nuevo corte");
+
+    const titleInp = document.getElementById("newPerTitleInp");
+    if (titleInp) {
+      titleInp.placeholder = isEn ? "e.g. Paycheck 1 / Bi-weekly" : "Ej. Pago Ene 1 / Quincena";
+      titleInp.value = "";
+    }
+
+    const freqSel = document.getElementById("newPerFreqSel");
+    if (freqSel) {
+      freqSel.innerHTML = getPayFreqOptions(isEn)
+        .map((opt) => `<option value="${opt.value}">${esc(opt.label)}</option>`)
+        .join("");
+      freqSel.value = defs.freq;
+    }
+
+    const inheritWrap = document.getElementById("newPerInheritWrap");
+    const inheritChk = document.getElementById("newPerInheritChk");
+    if (inheritWrap) inheritWrap.classList.toggle("hidden", !defs.hasPrev);
+    if (inheritChk) inheritChk.checked = !!defs.hasPrev;
+
+    const modeSuggested = document.getElementById("newPerModeSuggested");
+    const modeToday = document.getElementById("newPerModeToday");
+    const modeManual = document.getElementById("newPerModeManual");
+    if (modeSuggested) modeSuggested.checked = defs.defaultDateMode === "suggested";
+    if (modeToday) modeToday.checked = defs.defaultDateMode !== "suggested";
+    if (modeManual) modeManual.checked = false;
+
+    const manualInp = document.getElementById("newPerDateManualInp");
+    if (manualInp) {
+      manualInp.setAttribute("aria-label", isEn ? "Manual cut date" : "Fecha manual del corte");
+      manualInp.value = defs.suggestedDate || defs.todayDate;
+    }
+
+    updateNewPeriodModalPreview();
+    refreshAllNoxSelects(modal);
+    modal.classList.add("open");
+    syncBudgetFabVisibility();
+    syncFloatingMenuVisibility();
+
+    if (titleInp && typeof titleInp.focus === "function") {
+      setTimeout(() => {
+        try { titleInp.focus(); } catch (e) {}
+      }, 30);
+    }
   }
 
   function addExpenseItemToCategory(catAdd, focusAndScroll = false) {
@@ -6435,20 +6968,63 @@ function initApp() {
       }
     } else if (act === "new-period") {
       setPeriodPickerOpen(false);
-      const today = getLocalTodayISO();
-      const prev = activePeriod();
-      const effFreq = getEffectivePayFreq(prev);
+      closeAllModals();
+      openNewPeriodModal();
+    } else if (act === "confirm-new-period") {
+      const isEn = state.lang === "en";
+      const titleInp = document.getElementById("newPerTitleInp");
+      const freqSel = document.getElementById("newPerFreqSel");
+      const manualInp = document.getElementById("newPerDateManualInp");
+      const errEl = document.getElementById("newPerErrMsg");
+      const modeEl = document.querySelector('input[name="newPerDateMode"]:checked');
+      const mode = modeEl ? modeEl.value : "today";
+      const validFreqs = new Set(["52", "26", "24", "12", "1"]);
+      const chosenFreq = freqSel && validFreqs.has(String(freqSel.value)) ? String(freqSel.value) : "26";
+      const refPrev = newPeriodModalRefPeriod || activePeriod() || (state.periods && state.periods[0]) || null;
+      const inheritChk = document.getElementById("newPerInheritChk");
+      const shouldInheritBase = Boolean(refPrev && inheritChk && inheritChk.checked);
+      const todayIso = getLocalTodayISO();
+      let chosenDate = todayIso;
+      if (mode === "suggested" && refPrev && refPrev.date) {
+        chosenDate = computeNextPayDate(refPrev.date, chosenFreq);
+      } else if (mode === "manual") {
+        const rawManual = manualInp ? String(manualInp.value || "").trim() : "";
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(rawManual)) {
+          if (errEl) {
+            errEl.textContent = isEn ? "Please select a valid date." : "Por favor selecciona una fecha válida.";
+            errEl.classList.remove("hidden");
+          }
+          if (manualInp && typeof manualInp.focus === "function") manualInp.focus();
+          return;
+        }
+        chosenDate = rawManual;
+      }
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      const chosenTitle = titleInp ? String(titleInp.value || "").trim() : "";
       const built = buildItemsForNewPeriod({
-        prevPeriod: prev,
-        newCutDate: today,
+        prevPeriod: refPrev,
+        newCutDate: chosenDate,
         allPeriods: state.periods || [],
         pinnedMonthly: state.pinnedMonthly || [],
-        payFreq: effFreq
+        payFreq: chosenFreq
       });
-      if (built.effectivePayFreq) state.lastPayFreq = built.effectivePayFreq;
+      state.lastPayFreq = chosenFreq;
       const actor = state.deviceId || "local";
       const nowTs = Date.now();
-      const np = createBlankPeriod(genEntityId("p"), today, "", "", "");
+      const np = createBlankPeriod(
+        genEntityId("p"),
+        chosenDate,
+        chosenTitle,
+        shouldInheritBase ? (refPrev.countryRule || "") : "",
+        shouldInheritBase ? (refPrev.currency || "") : ""
+      );
+      np.payFreq = chosenFreq;
+      if (shouldInheritBase) {
+        np.earners = cloneEarnersStructureForNewPeriod(refPrev.earners, { actor, nowTs });
+      }
       touchEntity(np, actor, nowTs);
       np.items = (built.items || []).map((it) => ({
         ...it,
@@ -6463,31 +7039,33 @@ function initApp() {
       syncCrossPeriodDebtsAndSavings(state.periods, { tombstones: state.tombstones });
       state.activeId = np.id;
       lastCreatedPeriodId = np.id;
+      newPeriodModalRefPeriod = null;
       state.view = "budget";
+      closeAllModals();
       renderAll();
       save(true);
       const alertCount = built.items.filter((it) => {
         if (!it.recurring || it.pinFreq !== "monthly") return false;
-        const evPin = evaluateMonthlyPinDue({ cutDate: today, dueDay: it.pinDay || 1, payFreq: effFreq });
+        const evPin = evaluateMonthlyPinDue({ cutDate: chosenDate, dueDay: it.pinDay || 1, payFreq: chosenFreq });
         return evPin.needsAdvanceReserve;
       }).length;
       const debtCarriedCount = built.items.filter((it) => it.cat === "debt" && num(it.debtTotal) > 0).length;
       if (built.items.length > 0) {
         if (alertCount > 0) {
-          showToast(state.lang === "en"
-            ? `Period created with ${built.items.length} item(s) (${alertCount} due before next pay ⚠️)`
+          showToast(isEn
+            ? `Cut created with ${built.items.length} item(s) (${alertCount} due before next pay ⚠️)`
             : `Corte creado con ${built.items.length} partida(s) (${alertCount} vence(n) antes del próx. pago ⚠️)`);
         } else if (debtCarriedCount > 0) {
-          showToast(state.lang === "en"
-            ? `Period created with ${built.items.length} item(s) (${debtCarriedCount} active debt(s) carried)`
+          showToast(isEn
+            ? `Cut created with ${built.items.length} item(s) (${debtCarriedCount} active debt(s) carried)`
             : `Corte creado con ${built.items.length} partida(s) (${debtCarriedCount} deuda(s) con saldo activo)`);
         } else {
-          showToast(state.lang === "en"
-            ? `Period created with ${built.items.length} recurring item(s)`
+          showToast(isEn
+            ? `Cut created with ${built.items.length} recurring item(s)`
             : `Corte creado con ${built.items.length} gasto(s) recurrente(s)`);
         }
       } else {
-        showToast(state.lang === "en" ? "New blank budget created" : "Nuevo presupuesto en blanco creado");
+        showToast(isEn ? "New blank cut created" : "Nuevo corte en blanco creado");
       }
     } else if (act === "delete-period") {
       if (!p) return;
@@ -7403,6 +7981,14 @@ function initApp() {
   document.addEventListener("change", (ev) => {
     const t = ev.target;
 
+    if (t.id === "newPerFreqSel" || t.name === "newPerDateMode") {
+      updateNewPeriodModalPreview();
+      if (t.tagName === "SELECT") refreshNoxSelectButton(t);
+      return;
+    }
+    if (t.tagName === "SELECT" && t.classList.contains("select")) {
+      refreshNoxSelectButton(t);
+    }
     if (t.id === "impTargetModeSel") {
       importPreviewState.targetMode = ["per_sheet", "active", "new"].includes(t.value) ? t.value : "new";
       renderImportPreview();
@@ -7443,7 +8029,10 @@ function initApp() {
       onboardingDraft.country = next.country;
       onboardingDraft.currency = next.currency;
       const curSel = document.getElementById("onbCurrencySel");
-      if (curSel) curSel.value = onboardingDraft.currency;
+      if (curSel) {
+        curSel.value = onboardingDraft.currency;
+        refreshNoxSelectButton(curSel);
+      }
       const startBtn = document.getElementById("btnOnbStart");
       if (startBtn) startBtn.disabled = !next.isValid;
       return;
@@ -7688,6 +8277,21 @@ function initApp() {
       if (fabBtn) fabBtn.focus();
       return;
     }
+    const newPerModal = document.getElementById("newPeriodModal");
+    if (newPerModal && newPerModal.classList.contains("open")) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        newPeriodModalRefPeriod = null;
+        closeAllModals();
+        return;
+      }
+      if (ev.key === "Enter" && ev.target && ev.target.id === "newPerTitleInp") {
+        ev.preventDefault();
+        const confirmBtn = document.getElementById("btnConfirmNewPer");
+        if (confirmBtn) confirmBtn.click();
+        return;
+      }
+    }
     if (tourActive) {
       if (ev.key === "Escape") {
         ev.preventDefault();
@@ -7907,6 +8511,7 @@ function initApp() {
   }
 
   renderAll();
+  initNoxSelects();
   setupTopbarObserver();
   syncPwaInstallUi();
   syncConnectivityUi();
