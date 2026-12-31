@@ -2244,11 +2244,111 @@ function initApp() {
     return true;
   }
 
+  const TOUR_SEEN_KEY = "noxbudget_tour_seen";
+  const CLOUD_HINT_DISMISSED_KEY = "noxbudget_cloud_hint_dismissed";
+  let cloudAuthChecked = false;
+  let autoTourTimer = null;
+  let cloudCoachTimer = null;
+
+  function hasSeenTour() {
+    try {
+      return window.localStorage.getItem(TOUR_SEEN_KEY) === "true";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function markTourSeen() {
+    try {
+      window.localStorage.setItem(TOUR_SEEN_KEY, "true");
+    } catch (_) {}
+  }
+
+  function isCloudHintDismissed() {
+    try {
+      return window.localStorage.getItem(CLOUD_HINT_DISMISSED_KEY) === "true";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function hideCloudCoachmark() {
+    clearTimeout(cloudCoachTimer);
+    cloudCoachTimer = null;
+    const el = document.getElementById("cloudCoachmark");
+    if (el) el.classList.add("hidden");
+  }
+
+  function dismissCloudHint() {
+    try {
+      window.localStorage.setItem(CLOUD_HINT_DISMISSED_KEY, "true");
+    } catch (_) {}
+    hideCloudCoachmark();
+  }
+
+  function positionCloudCoachmark() {
+    const coach = document.getElementById("cloudCoachmark");
+    const btn = document.getElementById("cloudStatusBtn");
+    const arrow = document.getElementById("cloudCoachArrow");
+    if (!coach || !btn) return false;
+    const rect = btn.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.bottom < 0 || rect.top > window.innerHeight) {
+      coach.classList.add("hidden");
+      return false;
+    }
+    const vw = window.innerWidth;
+    const coachW = Math.min(296, vw - 24);
+    const rightMargin = Math.max(12, Math.min(vw - coachW - 12, vw - rect.right - 2));
+    const topPos = Math.max(12, Math.round(rect.bottom + 12));
+    coach.style.top = `${topPos}px`;
+    coach.style.right = `${Math.round(rightMargin)}px`;
+    if (arrow) {
+      const btnCenterFromRight = vw - (rect.left + rect.width / 2);
+      const arrowRight = Math.max(14, Math.min(coachW - 26, Math.round(btnCenterFromRight - rightMargin - 6)));
+      arrow.style.right = `${arrowRight}px`;
+    }
+    return true;
+  }
+
+  function renderCloudCoachmarkCopy() {
+    const isEn = state.lang === "en";
+    setTxt("cloudCoachTitle", isEn ? "Back up to the cloud" : "Respalda en la nube");
+    setTxt("cloudCoachDesc", isEn
+      ? "Tap here anytime to sign up or sign in, back up your budgets in the cloud, and use NoxBudget across devices."
+      : "Desde aquí puedes registrarte o iniciar sesión cuando quieras para respaldar tus datos en la nube y usar NoxBudget en varios dispositivos.");
+    setTxt("cloudCoachGotItBtn", isEn ? "Got it" : "Entendido");
+    const closeBtn = document.querySelector("#cloudCoachmark .cloud-coach-close");
+    if (closeBtn) closeBtn.setAttribute("aria-label", isEn ? "Close tip" : "Cerrar aviso");
+  }
+
+  function maybeShowCloudCoachmark() {
+    const coach = document.getElementById("cloudCoachmark");
+    if (!coach) return;
+    if (!cloudAuthChecked || !state.onboardingCompleted || tourActive || isCloudHintDismissed() || syncAdapter.isSignedIn() || isAnyModalOpen() || (window.innerWidth <= 960 && isSidebarCurrentlyOpen())) {
+      coach.classList.add("hidden");
+      return;
+    }
+    renderCloudCoachmarkCopy();
+    if (positionCloudCoachmark()) {
+      coach.classList.remove("hidden");
+    }
+  }
+
+  function scheduleCloudCoachmark(delayMs = 300) {
+    clearTimeout(cloudCoachTimer);
+    cloudCoachTimer = setTimeout(() => {
+      maybeShowCloudCoachmark();
+    }, delayMs);
+  }
+
   const syncAdapter = createSyncAdapter({
     onStatusChange: (info) => {
       cloudSyncInfo = { ...cloudSyncInfo, ...info };
       const resolved = resolveSyncStatus({ ...cloudSyncInfo, lang: state.lang });
       setCloudStatus(resolved.cssClass, resolved.label, resolved.mode === "synced");
+      if (cloudSyncInfo.signedIn) {
+        hideCloudCoachmark();
+      }
       const modal = document.getElementById("cloudSyncModal");
       if (modal && modal.classList.contains("open")) {
         renderCloudSyncModal();
@@ -5439,14 +5539,9 @@ function initApp() {
       }
     }
 
+    // Keep the sidebar closed when entering the tour so it never covers overlays or tooltips.
     if (prep === "sidebar") {
-      const sb = document.getElementById("appSidebar");
-      const wasDesktopCollapsed = sb ? sb.classList.contains("collapsed") : false;
-      if (!isSidebarCurrentlyOpen()) {
-        revert.openedSidebar = true;
-        revert.desktopWasCollapsed = wasDesktopCollapsed;
-        applySidebarAction("toggle-sidebar");
-      }
+      revert.openedSidebar = false;
     }
 
     if (prep === "payroll" || prep === "extra") {
@@ -5564,9 +5659,6 @@ function initApp() {
     prepareTourStepState(s);
     renderAll();
 
-    if (tourStepRevert && tourStepRevert.openedSidebar && !isSidebarCurrentlyOpen()) {
-      applySidebarAction("toggle-sidebar");
-    }
     if (tourForceFab) {
       syncBudgetFabVisibility();
     }
@@ -5576,7 +5668,19 @@ function initApp() {
       hudEl.classList.toggle("is-top", s.hudPosition === "top");
     }
 
-    const primarySel = resolveTourTargetSelector(s.selectors || (s.el ? [s.el] : []), (sel) => !!document.querySelector(sel));
+    const rawSelectors = s.selectors || (s.el ? [s.el] : []);
+    const candidateSelectors = isSidebarCurrentlyOpen()
+      ? rawSelectors
+      : rawSelectors.filter((sel) => sel !== "#appSidebar");
+    const primarySel = resolveTourTargetSelector(
+      candidateSelectors.length > 0 ? candidateSelectors : rawSelectors,
+      (sel) => {
+        const node = document.querySelector(sel);
+        if (!node) return false;
+        if (sel === "#appSidebar") return isSidebarCurrentlyOpen();
+        return true;
+      }
+    );
     const target = primarySel ? document.querySelector(primarySel) : null;
     if (target) {
       target.classList.add("tour-highlight");
@@ -5618,6 +5722,11 @@ function initApp() {
   }
 
   function startTour() {
+    clearTimeout(autoTourTimer);
+    autoTourTimer = null;
+    hideCloudCoachmark();
+    closeSidebar();
+    closeMobileSidebar();
     tourActive = true;
     tourStep = 0;
     tourTempPeriodId = null;
@@ -5628,6 +5737,7 @@ function initApp() {
   }
 
   function endTour() {
+    markTourSeen();
     tourActive = false;
     restoreTourStepOverrides();
     clearTourHighlights();
@@ -5651,6 +5761,7 @@ function initApp() {
       tourTempPeriodId = null;
     }
     renderAll();
+    scheduleCloudCoachmark(280);
   }
 
   /* Build Clean Template HTML for Sharing */
@@ -5855,6 +5966,16 @@ function initApp() {
       showToast(state.lang === "en"
         ? `Ready! Configured for ${getCountryName(state.defaultCountry, "en")} (${state.defaultCurrency})`
         : `¡Listo! Configurado para ${getCountryName(state.defaultCountry, "es")} (${state.defaultCurrency})`);
+      if (!hasSeenTour() && !tourActive) {
+        clearTimeout(autoTourTimer);
+        autoTourTimer = setTimeout(() => {
+          if (state.onboardingCompleted && !tourActive && !hasSeenTour() && !isAnyModalOpen()) {
+            startTour();
+          }
+        }, 420);
+      } else {
+        scheduleCloudCoachmark(350);
+      }
     } else if (act === "toggle-sidebar") {
       toggleSidebar();
     } else if (act === "close-sidebar") {
@@ -5880,6 +6001,7 @@ function initApp() {
       renderAll();
       save(false);
     } else if (act === "cloud-ping") {
+      dismissCloudHint();
       save(true);
       closeAllModals();
       pendingRestoreSnapId = "";
@@ -5891,6 +6013,8 @@ function initApp() {
       syncFloatingMenuVisibility();
       syncAdapter.emitStatus(DEFAULT_BUDGET_ID).catch(() => {});
       refreshAutoSnapshotsUi().catch(() => {});
+    } else if (act === "dismiss-cloud-hint") {
+      dismissCloudHint();
     } else if (act === "sync-snap-create") {
       save(true);
       const isEn = state.lang === "en";
@@ -7004,6 +7128,7 @@ function initApp() {
       document.body.removeChild(ta);
       document.getElementById("roomCopyFeedback").textContent = (state.lang === "en" ? "Link copied: " : "Enlace copiado: ") + shareUrl;
     } else if (act === "start-tour") {
+      closeSidebar();
       closeMobileSidebar();
       startTour();
     } else if (act === "end-tour") {
@@ -7786,12 +7911,46 @@ function initApp() {
   syncPwaInstallUi();
   syncConnectivityUi();
   registerServiceWorker();
+  window.addEventListener("resize", () => {
+    const coach = document.getElementById("cloudCoachmark");
+    if (coach && !coach.classList.contains("hidden")) {
+      positionCloudCoachmark();
+    }
+  });
+  window.addEventListener("scroll", () => {
+    const coach = document.getElementById("cloudCoachmark");
+    if (coach && !coach.classList.contains("hidden")) {
+      positionCloudCoachmark();
+    }
+  }, { passive: true });
   mirrorStateToIndexedDb(state, { deviceId: state.deviceId, markInitialMigration: true }).catch(() => {});
   syncAdapter.restoreSession().then((sess) => {
+    cloudAuthChecked = true;
     if (sess && syncAdapter.isConfigured()) {
+      hideCloudCoachmark();
       handlePostAuthLinkCheck().catch(() => {});
+    } else if (state.onboardingCompleted) {
+      if (!hasSeenTour() && !tourActive && !isAnyModalOpen()) {
+        clearTimeout(autoTourTimer);
+        autoTourTimer = setTimeout(() => {
+          if (state.onboardingCompleted && !tourActive && !hasSeenTour() && !isAnyModalOpen()) {
+            startTour();
+          }
+        }, 350);
+      } else {
+        scheduleCloudCoachmark(320);
+      }
     }
-  }).catch(() => {});
+  }).catch(() => {
+    cloudAuthChecked = true;
+    if (state.onboardingCompleted) {
+      if (!hasSeenTour() && !tourActive && !isAnyModalOpen()) {
+        startTour();
+      } else {
+        scheduleCloudCoachmark(320);
+      }
+    }
+  });
   refreshAutoSnapshotsUi().catch(() => {});
   // Stage 3.5 integration point (read-only snapshot counter accessor)
   if (typeof window !== "undefined") {

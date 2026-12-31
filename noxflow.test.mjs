@@ -3041,3 +3041,45 @@ test("UX: add-item scrolls and focuses new expense card; add-purchase uses local
   assert.ok(addPurBlock.includes('block: "center"'));
   assert.ok(addPurBlock.includes("noteInp.focus({ preventScroll: true })"));
 });
+
+test("UX: guided tour closes sidebar without reopening, auto-runs once via noxbudget_tour_seen, and cloud coachmark waits for tour and skips signed-in users", () => {
+  const appSrc = fs.readFileSync("./app.js", "utf8");
+  const htmlSrc = fs.readFileSync("./index.html", "utf8");
+
+  assert.ok(appSrc.includes('const TOUR_SEEN_KEY = "noxbudget_tour_seen";'));
+  assert.ok(appSrc.includes('const CLOUD_HINT_DISMISSED_KEY = "noxbudget_cloud_hint_dismissed";'));
+  assert.ok(appSrc.includes("markTourSeen()"));
+  assert.ok(appSrc.includes("hideCloudCoachmark()"));
+  assert.ok(appSrc.includes("scheduleCloudCoachmark("));
+
+  // startTour closes sidebar and hides coachmark
+  const startTourStart = appSrc.indexOf("function startTour()");
+  const startTourBlock = appSrc.slice(startTourStart, startTourStart + 420);
+  assert.ok(startTourBlock.includes("closeSidebar();"));
+  assert.ok(startTourBlock.includes("closeMobileSidebar();"));
+  assert.ok(startTourBlock.includes("hideCloudCoachmark();"));
+
+  // prepareTourStepState must not reopen the sidebar during the tour
+  const prepStart = appSrc.indexOf("function prepareTourStepState(");
+  const prepBlock = appSrc.slice(prepStart, prepStart + 1000);
+  assert.equal(prepBlock.includes('applySidebarAction("toggle-sidebar")'), false);
+
+  // endTour marks seen and schedules cloud coachmark after tour ends
+  const endTourStart = appSrc.indexOf("function endTour()");
+  const endTourBlock = appSrc.slice(endTourStart, endTourStart + 900);
+  assert.ok(endTourBlock.includes("markTourSeen();"));
+  assert.ok(endTourBlock.includes("scheduleCloudCoachmark("));
+
+  // maybeShowCloudCoachmark guards against tourActive, signed-in, dismissed, and unauthenticated boot race
+  const maybeStart = appSrc.indexOf("function maybeShowCloudCoachmark()");
+  const maybeBlock = appSrc.slice(maybeStart, maybeStart + 450);
+  assert.ok(maybeBlock.includes("!cloudAuthChecked"));
+  assert.ok(maybeBlock.includes("tourActive"));
+  assert.ok(maybeBlock.includes("isCloudHintDismissed()"));
+  assert.ok(maybeBlock.includes("syncAdapter.isSignedIn()"));
+
+  // HTML coachmark markup present with arrow and Got it / dismiss button
+  assert.ok(htmlSrc.includes('id="cloudCoachmark"'));
+  assert.ok(htmlSrc.includes('id="cloudCoachArrow"'));
+  assert.ok(htmlSrc.includes('data-action="dismiss-cloud-hint"'));
+});
